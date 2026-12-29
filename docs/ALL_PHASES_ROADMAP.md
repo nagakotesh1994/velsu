@@ -37,5 +37,5 @@ Execute one phase at a time, verifying `go vet ./...`, `go test ./...`, and `go 
 ---
 
 ## Pending / Optional Tasks
-- [ ] **Canonical `LICENSE` & Git Publish:** Replace `LICENSE` with the verbatim official Apache 2.0 text (`https://www.apache.org/licenses/LICENSE-2.0.txt`), run `git init`, commit, and push to `github.com/nagakotesh1994/velsu` (verifying `go test -race -cover ./...` passes in GitHub Actions CI).
+- [x] **Canonical `LICENSE` & Git Publish:** Replace `LICENSE` with the verbatim official Apache 2.0 text (`https://www.apache.org/licenses/LICENSE-2.0.txt`), run `git init`, commit, and push to `github.com/nagakotesh1994/velsu` (verifying `go test -race -cover ./...` passes in GitHub Actions CI).
 - [ ] **Optional Minimal Auth Primitives (`pkg/auth`):** Add lightweight identity context helpers, `Authenticator` interface, and RBAC middleware (`RequireRole(...)`) with zero database or token-library lock-in.
