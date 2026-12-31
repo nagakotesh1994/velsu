@@ -101,9 +101,25 @@ func TestRunCLIEndToEndAndGuards(t *testing.T) {
 }
 
 func TestRedactDSN(t *testing.T) {
-	got := RedactDSN("postgres://appuser:supersecret@db.example.com:5432/mydb?sslmode=require")
-	if strings.Contains(got, "supersecret") || !strings.Contains(got, "REDACTED") {
-		t.Fatalf("expected password redacted, got %q", got)
+	cases := []struct {
+		name   string
+		dsn    string
+		secret string
+	}{
+		{name: "postgres url", dsn: "postgres://appuser:supersecret@db.example.com:5432/mydb?sslmode=require", secret: "supersecret"},
+		{name: "url query password", dsn: "postgres://appuser@db.example.com:5432/mydb?password=querysecret&sslmode=require", secret: "querysecret"},
+		{name: "mysql tcp dsn", dsn: "velsu_test:mysqlsecret@tcp(127.0.0.1:3306)/velsu_test?parseTime=true", secret: "mysqlsecret"},
+		{name: "mysql alphanumeric user dsn", dsn: "root:rootsecret@tcp(127.0.0.1:3306)/mydb", secret: "rootsecret"},
+		{name: "libpq kv dsn", dsn: "host=127.0.0.1 port=5432 user=postgres password=kvsecret dbname=velsu", secret: "kvsecret"},
+		{name: "libpq quoted password", dsn: "host=127.0.0.1 user=postgres password='spaced secret' dbname=velsu", secret: "spaced secret"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactDSN(tc.dsn)
+			if strings.Contains(got, tc.secret) || !strings.Contains(got, "REDACTED") {
+				t.Fatalf("expected secret %q redacted in %q, got %q", tc.secret, tc.dsn, got)
+			}
+		})
 	}
 	noPwd := "postgres://appuser@localhost:5432/mydb"
 	if RedactDSN(noPwd) != noPwd {

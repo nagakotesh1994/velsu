@@ -156,6 +156,12 @@ func (c *stubConn) ExecContext(ctx context.Context, query string, args []driver.
 
 func (c *stubConn) QueryContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	c.state.record(c.id, "QUERY", query, ctx.Err())
+	if strings.Contains(query, "current_database()") {
+		return &stubRows{cols: []string{"db", "schema"}, rows: [][]driver.Value{{"testdb", "public"}}}, nil
+	}
+	if strings.Contains(query, "DATABASE()") && strings.Contains(query, "COALESCE") {
+		return &stubRows{cols: []string{"db"}, rows: [][]driver.Value{{"testdb"}}}, nil
+	}
 	if strings.Contains(query, "pg_advisory_unlock") {
 		if c.state.failUnlock {
 			return nil, errors.New("unlock connection hiccup")

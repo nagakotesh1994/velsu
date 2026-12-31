@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -334,17 +335,48 @@ func hasExplicitFlag(args []string, name string) bool {
 	return false
 }
 
-// RedactDSN masks passwords in URL-style database DSNs before logging or displaying.
+var (
+	mysqlDSNPasswordRegex = regexp.MustCompile(`^([^:@/]+):([^@]*)@((?:tcp|unix|udp|cloudsql)\([^)]*\)|[^/\s]*)(/.*)?$`)
+	kvPasswordRegex       = regexp.MustCompile(`(?i)\b(password|passwd|pwd)=('[^']*'|"[^"]*"|\S+)`)
+)
+
+// RedactDSN masks passwords in URL-style DSNs (including sensitive query params),
+// MySQL driver DSNs (user:pass@tcp(host)/db), and libpq keyword/value DSNs
+// (password=...) before logging or displaying (MIG-05.07).
 func RedactDSN(dsn string) string {
-	u, err := url.Parse(dsn)
-	if err != nil || u.User == nil {
-		return dsn
+	if strings.Contains(dsn, "://") {
+		if u, err := url.Parse(dsn); err == nil {
+			changed := false
+			if u.User != nil {
+				if _, hasPwd := u.User.Password(); hasPwd {
+					u.User = url.UserPassword(u.User.Username(), "REDACTED")
+					changed = true
+				}
+			}
+			if q := u.Query(); len(q) > 0 {
+				for k := range q {
+					switch strings.ToLower(k) {
+					case "password", "passwd", "pwd", "pass", "secret", "token":
+						q.Set(k, "REDACTED")
+						changed = true
+					}
+				}
+				if changed {
+					u.RawQuery = q.Encode()
+				}
+			}
+			if changed {
+				return u.String()
+			}
+			return dsn
+		}
 	}
-	if _, hasPwd := u.User.Password(); !hasPwd {
-		return dsn
+
+	if m := mysqlDSNPasswordRegex.FindStringSubmatch(dsn); m != nil {
+		return m[1] + ":REDACTED@" + m[3] + m[4]
 	}
-	u.User = url.UserPassword(u.User.Username(), "REDACTED")
-	return u.String()
+
+	return kvPasswordRegex.ReplaceAllString(dsn, "${1}=REDACTED")
 }
 
 func writeLine(w io.Writer, msg string) {

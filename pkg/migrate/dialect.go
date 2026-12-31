@@ -123,11 +123,16 @@ func (PostgresDialect) MaxBatchSQL(table string) string {
 	return fmt.Sprintf(`SELECT COALESCE(MAX(batch), 0) FROM %s`, quoteDouble(table))
 }
 
-// AcquireLock takes a session-level PostgreSQL advisory lock on conn and returns
-// a release function bound to that exact same *sql.Conn that verifies the boolean
-// unlock return value.
+// AcquireLock takes a session-level PostgreSQL advisory lock scoped to
+// (current_database(), current_schema(), table) on conn and returns a release
+// function bound to that exact same *sql.Conn that verifies the boolean unlock
+// return value (MIG-05.01, MIG-05.02).
 func (PostgresDialect) AcquireLock(ctx context.Context, conn *sql.Conn, table string) (func(context.Context) error, error) {
-	lockID := postgresLockKey(table)
+	var dbName, schemaName string
+	if err := conn.QueryRowContext(ctx, `SELECT current_database(), COALESCE(current_schema(), '')`).Scan(&dbName, &schemaName); err != nil {
+		return nil, fmt.Errorf("migrate: inspect postgres database/schema for lock: %w", err)
+	}
+	lockID := postgresLockKey(dbName, schemaName, table)
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, lockID); err != nil {
 		return nil, fmt.Errorf("migrate: acquire postgres advisory lock: %w", err)
 	}
@@ -144,7 +149,25 @@ func (PostgresDialect) AcquireLock(ctx context.Context, conn *sql.Conn, table st
 }
 
 func (PostgresDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, _ string) error {
-	// Drop views first, then tables in current_schema().
+	var schemaName string
+	if err := conn.QueryRowContext(ctx, `SELECT COALESCE(current_schema(), '')`).Scan(&schemaName); err != nil {
+		return fmt.Errorf("migrate: read postgres current_schema(): %w", err)
+	}
+	if schemaName == "" {
+		return errors.New("migrate: postgres current_schema() is empty; set search_path before DropAllObjects")
+	}
+
+	// Drop materialized views, regular views, then tables in current_schema().
+	matViews, err := queryStrings(ctx, conn, `SELECT matviewname FROM pg_matviews WHERE schemaname = current_schema()`)
+	if err != nil {
+		return fmt.Errorf("migrate: list postgres materialized views: %w", err)
+	}
+	for _, mv := range matViews {
+		if _, err := conn.ExecContext(ctx, `DROP MATERIALIZED VIEW IF EXISTS `+quoteDouble(mv)+` CASCADE`); err != nil {
+			return fmt.Errorf("migrate: drop materialized view %q: %w", mv, err)
+		}
+	}
+
 	views, err := queryStrings(ctx, conn, `SELECT table_name FROM information_schema.views WHERE table_schema = current_schema()`)
 	if err != nil {
 		return fmt.Errorf("migrate: list postgres views: %w", err)
@@ -167,9 +190,9 @@ func (PostgresDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, _ str
 	return nil
 }
 
-func postgresLockKey(table string) int64 {
+func postgresLockKey(dbName, schemaName, table string) int64 {
 	h := fnv.New64a()
-	_, _ = h.Write([]byte("velsu_migrate:" + table))
+	_, _ = h.Write([]byte("velsu_migrate:" + dbName + ":" + schemaName + ":" + table))
 	return int64(h.Sum64())
 }
 
@@ -471,8 +494,14 @@ func (MySQLDialect) MaxBatchSQL(table string) string {
 	return fmt.Sprintf(`SELECT COALESCE(MAX(batch), 0) FROM %s`, quoteBacktick(table))
 }
 
+// AcquireLock acquires a MySQL named lock scoped to (DATABASE(), table) so
+// independent databases on the same server do not contend (MIG-05.02).
 func (MySQLDialect) AcquireLock(ctx context.Context, conn *sql.Conn, table string) (func(context.Context) error, error) {
-	lockName := mysqlLockName(table)
+	var dbName string
+	if err := conn.QueryRowContext(ctx, `SELECT COALESCE(DATABASE(), '')`).Scan(&dbName); err != nil {
+		return nil, fmt.Errorf("migrate: inspect mysql database for lock: %w", err)
+	}
+	lockName := mysqlLockName(dbName, table)
 	var acquired sql.NullInt64
 	if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK(?, 30)`, lockName).Scan(&acquired); err != nil {
 		return nil, fmt.Errorf("migrate: acquire mysql lock %q: %w", lockName, err)
@@ -548,9 +577,12 @@ func (MySQLDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, _ string
 	return nil
 }
 
-func mysqlLockName(table string) string {
+func mysqlLockName(dbName, table string) string {
 	// MySQL GET_LOCK names are limited to 64 characters.
-	name := "velsu_migrate_" + table
+	name := "velsu_migrate_" + dbName + "_" + table
+	if dbName == "" {
+		name = "velsu_migrate_" + table
+	}
 	if len(name) <= 64 {
 		return name
 	}

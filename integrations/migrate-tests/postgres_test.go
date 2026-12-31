@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -157,5 +158,138 @@ DROP INDEX CONCURRENTLY IF EXISTS idx_users_email_lower;
 	}
 	if err := release(context.Background()); err != nil {
 		t.Fatalf("release lock: %v", err)
+	}
+}
+
+func TestPostgresSchemaScopedLockAndConcurrentRunners(t *testing.T) {
+	// MIG-05.02: advisory locks must be scoped per (database, schema, table) so
+	// distinct schemas do not block each other, while concurrent runners against
+	// the SAME schema serialize cleanly and apply each migration once.
+	dbA, _ := openPostgresIsolatedSchema(t)
+	dbB, _ := openPostgresIsolatedSchema(t)
+	ctx := context.Background()
+
+	// Hold lock on schema A and verify schema B acquires immediately.
+	connA, err := dbA.Conn(ctx)
+	if err != nil {
+		t.Fatalf("dbA.Conn: %v", err)
+	}
+	defer connA.Close()
+	releaseA, err := migrate.PostgresDialect{}.AcquireLock(ctx, connA, migrate.DefaultTable)
+	if err != nil {
+		t.Fatalf("AcquireLock A: %v", err)
+	}
+
+	connB, err := dbB.Conn(ctx)
+	if err != nil {
+		_ = releaseA(context.Background())
+		t.Fatalf("dbB.Conn: %v", err)
+	}
+	defer connB.Close()
+	shortCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	releaseB, err := migrate.PostgresDialect{}.AcquireLock(shortCtx, connB, migrate.DefaultTable)
+	if err != nil {
+		_ = releaseA(context.Background())
+		t.Fatalf("MIG-05.02 regression: schema B blocked by schema A advisory lock: %v", err)
+	}
+	if err := releaseB(context.Background()); err != nil {
+		_ = releaseA(context.Background())
+		t.Fatalf("releaseB: %v", err)
+	}
+	// Calling releaseB a second time must report lock was NOT held (MIG-05.01).
+	if err := releaseB(context.Background()); err == nil {
+		_ = releaseA(context.Background())
+		t.Fatal("expected second pg_advisory_unlock to fail loudly")
+	}
+	if err := releaseA(context.Background()); err != nil {
+		t.Fatalf("releaseA: %v", err)
+	}
+
+	// Verify DryRun on empty schema succeeds cleanly (missing table 42P01).
+	rDry, err := migrate.New(dbA, migrate.PostgresDialect{})
+	if err != nil {
+		t.Fatalf("New rDry: %v", err)
+	}
+	_ = rDry.Register(migrate.Migration{
+		Version: "20261231090000",
+		Name:    "create_events",
+		UpSQL:   `CREATE TABLE events (id BIGSERIAL PRIMARY KEY, note TEXT NOT NULL); INSERT INTO events (note) VALUES ('once');`,
+	})
+	dry, err := rDry.Up(ctx, migrate.UpOptions{DryRun: true})
+	if err != nil || len(dry) != 1 {
+		t.Fatalf("DryRun on empty Postgres schema failed: actions=%+v err=%v", dry, err)
+	}
+
+	// Concurrent runners on schema A must apply the migration exactly once.
+	var wg sync.WaitGroup
+	errs := make([]error, 3)
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			r, err := migrate.New(dbA, migrate.PostgresDialect{})
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			_ = r.Register(migrate.Migration{
+				Version: "20261231090000",
+				Name:    "create_events",
+				UpSQL:   `CREATE TABLE events (id BIGSERIAL PRIMARY KEY, note TEXT NOT NULL); INSERT INTO events (note) VALUES ('once');`,
+			})
+			_, errs[idx] = r.Up(ctx, migrate.UpOptions{})
+		}(i)
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("concurrent runner %d failed: %v", i, e)
+		}
+	}
+	var count int
+	if err := dbA.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&count); err != nil {
+		t.Fatalf("count events: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected migration applied once, got %d rows", count)
+	}
+}
+
+func TestPostgresEmptySearchPathDropAllFailsClosed(t *testing.T) {
+	// MIG-05.02: DropAllObjects with empty search_path must fail loudly rather
+	// than silently dropping 0 objects and returning nil.
+	db, _ := openPostgresIsolatedSchema(t)
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `SET search_path TO ''`); err != nil {
+		t.Fatalf("clear search_path: %v", err)
+	}
+	if err := (migrate.PostgresDialect{}).DropAllObjects(ctx, conn, migrate.DefaultTable); err == nil {
+		t.Fatal("expected DropAllObjects with empty search_path to return an error")
+	}
+}
+
+func TestPostgresMaterializedViewDroppedOnFresh(t *testing.T) {
+	db, _ := openPostgresIsolatedSchema(t)
+	ctx := context.Background()
+	runner, err := migrate.New(db, migrate.PostgresDialect{})
+	if err != nil {
+		t.Fatalf("migrate.New: %v", err)
+	}
+	_ = runner.Register(migrate.Migration{
+		Version: "20261231090000",
+		Name:    "with_matview",
+		UpSQL:   `CREATE TABLE base_t (id INT PRIMARY KEY); CREATE MATERIALIZED VIEW mv_t AS SELECT id FROM base_t;`,
+	})
+	if _, err := runner.Up(ctx, migrate.UpOptions{}); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	if _, err := runner.Fresh(ctx, migrate.FreshOptions{}); err != nil {
+		t.Fatalf("Fresh with materialized view failed: %v", err)
 	}
 }
