@@ -1111,3 +1111,32 @@ func TestTelemetryMCPApplicationFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPPanicRecordedAsInternalOutcome(t *testing.T) {
+	// R-04: if an MCP tool handler panics, the observer must record "internal"
+	// (never "ok") while letting the panic propagate identically to Recover.
+	collector := telemetry.New()
+	r := router.New()
+	r.Use(middleware.Recover(nil))
+	router.HandleTyped(r, "POST /panic", func(ctx context.Context, _ router.Empty) (router.Empty, error) {
+		panic("unexpected tool crash")
+	}, router.WithMCPTool("panic_tool", "Panics"), router.WithAllowPublicMCP())
+	Register(r, Config{
+		Name:     "r04-test",
+		Version:  "1.0.0",
+		Observer: collector,
+	})
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, DefaultPath, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"panic_tool"}}`)))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 from Recover, got %d", rec.Code)
+	}
+	snap := collector.Snapshot()
+	if snap.MCPInFlight != 0 || snap.MCPTotalCalls != 1 || snap.MCPTotalErrors != 1 {
+		t.Fatalf("R-04 regression: expected 1 MCP call / 1 error / 0 in-flight, got %+v", snap)
+	}
+	if len(snap.MCPByTool) != 1 || snap.MCPByTool[0].Outcome != "internal" {
+		t.Fatalf("R-04 regression: expected outcome=internal on panic, got %+v", snap.MCPByTool)
+	}
+}

@@ -400,7 +400,14 @@ func waitPoll(ctx context.Context, d time.Duration) error {
 // If restoration or verification fails, ErrForeignKeyRestoreFailed is joined
 // into retErr and Runner.withLockedConn discards the physical connection via
 // conn.Raw returning driver.ErrBadConn.
-func (SQLiteDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, excludeTable string) (retErr error) {
+func (d SQLiteDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, excludeTable string) error {
+	return d.dropAllObjectsFenced(ctx, conn, excludeTable, nil)
+}
+
+// dropAllObjectsFenced checks lock ownership before every DROP statement so a
+// holder whose lease expired mid-Fresh halts immediately instead of continuing
+// destructive drops (R-01).
+func (SQLiteDialect) dropAllObjectsFenced(ctx context.Context, conn *sql.Conn, excludeTable string, lock LockHandle) (retErr error) {
 	var prevFK int64
 	if err := conn.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&prevFK); err != nil {
 		return fmt.Errorf("migrate: read sqlite foreign_keys setting: %w", err)
@@ -437,6 +444,9 @@ func (SQLiteDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, exclude
 		return fmt.Errorf("migrate: list sqlite views: %w", err)
 	}
 	for _, v := range views {
+		if err := verifyLockHandle(ctx, lock); err != nil {
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, `DROP VIEW IF EXISTS `+quoteDouble(v)); err != nil {
 			return fmt.Errorf("migrate: drop sqlite view %q: %w", v, err)
 		}
@@ -449,6 +459,9 @@ func (SQLiteDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, exclude
 	for _, tbl := range tables {
 		if lockTable != "" && tbl == lockTable {
 			continue
+		}
+		if err := verifyLockHandle(ctx, lock); err != nil {
+			return err
 		}
 		if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS `+quoteDouble(tbl)); err != nil {
 			return fmt.Errorf("migrate: drop sqlite table %q: %w", tbl, err)

@@ -506,3 +506,101 @@ func TestSQLiteMigrationOwnerLoss(t *testing.T) {
 		t.Fatalf("stale release clobbered lock owner: got %q, want other-process", owner)
 	}
 }
+
+func TestSQLiteDryRunIsStrictlyReadOnly(t *testing.T) {
+	// R-03: DryRun for both Up and Rollback must not create or mutate the
+	// migration tracking table or the SQLite lock table.
+	dbPath := filepath.Join(t.TempDir(), "readonly_dryrun.db")
+	db := openFileSQLite(t, dbPath)
+	defer db.Close()
+
+	runner, err := migrate.New(db, migrate.SQLiteDialect{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_ = runner.Register(migrate.Migration{
+		Version: "20261231090000",
+		Name:    "init",
+		UpSQL:   "CREATE TABLE sample (id INTEGER PRIMARY KEY);",
+		DownSQL: "DROP TABLE sample;",
+	})
+
+	actions, err := runner.Up(context.Background(), migrate.UpOptions{DryRun: true})
+	if err != nil || len(actions) != 1 || !actions[0].DryRun {
+		t.Fatalf("Up DryRun unexpected: actions=%+v err=%v", actions, err)
+	}
+	rb, err := runner.Rollback(context.Background(), migrate.RollbackOptions{DryRun: true})
+	if err != nil || len(rb) != 0 {
+		t.Fatalf("Rollback DryRun unexpected: rb=%+v err=%v", rb, err)
+	}
+	var tableCount int
+	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).Scan(&tableCount); err != nil {
+		t.Fatalf("count tables: %v", err)
+	}
+	if tableCount != 0 {
+		t.Fatalf("R-03 regression: DryRun created %d table(s) (expected 0)", tableCount)
+	}
+}
+
+func TestSQLiteUpSeedRunsUnderLock(t *testing.T) {
+	// R-01: Up{Seed: true} runs Seed inside the migration lock (rejecting
+	// MaxOpenConns(1) cleanly instead of deadlocking or running unlocked).
+	dbPath := filepath.Join(t.TempDir(), "up_seed.db")
+
+	dbSingle := openFileSQLite(t, dbPath)
+	defer dbSingle.Close()
+	rSingle, err := migrate.New(dbSingle, migrate.SQLiteDialect{}, migrate.WithSeed(func(ctx context.Context, db *sql.DB) error {
+		return nil
+	}))
+	if err != nil {
+		t.Fatalf("New single: %v", err)
+	}
+	if _, err := rSingle.Up(context.Background(), migrate.UpOptions{Seed: true}); err == nil {
+		t.Fatal("expected Up{Seed: true} on MaxOpenConns(1) to fail loudly")
+	}
+
+	dsn := "file:" + filepath.ToSlash(dbPath) + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	dbPool, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("open sqlite pool: %v", err)
+	}
+	defer dbPool.Close()
+	dbPool.SetMaxOpenConns(2)
+
+	enteredSeed := make(chan struct{})
+	releaseSeed := make(chan struct{})
+	rPool, err := migrate.New(dbPool, migrate.SQLiteDialect{}, migrate.WithSeed(func(ctx context.Context, db *sql.DB) error {
+		close(enteredSeed)
+		<-releaseSeed
+		return nil
+	}))
+	if err != nil {
+		t.Fatalf("New pool: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := rPool.Up(context.Background(), migrate.UpOptions{Seed: true})
+		done <- err
+	}()
+
+	<-enteredSeed
+	dbOther, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		close(releaseSeed)
+		t.Fatalf("open other sqlite: %v", err)
+	}
+	defer dbOther.Close()
+	rOther, _ := migrate.New(dbOther, migrate.SQLiteDialect{})
+	shortCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	_, lockErr := rOther.Up(shortCtx, migrate.UpOptions{})
+	close(releaseSeed)
+
+	if err := <-done; err != nil {
+		t.Fatalf("Up{Seed: true} failed: %v", err)
+	}
+	if lockErr == nil {
+		t.Fatal("R-01 regression: second runner acquired lock while Up Seed was running")
+	}
+}

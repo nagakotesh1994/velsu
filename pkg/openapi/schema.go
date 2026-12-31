@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"encoding/json"
 	"reflect"
 	"slices"
 	"strconv"
@@ -26,8 +27,8 @@ type Schema struct {
 	Enum                 []any              `json:"enum,omitempty"`
 	MinLength            *int               `json:"minLength,omitempty"`
 	MaxLength            *int               `json:"maxLength,omitempty"`
-	Minimum              *float64           `json:"minimum,omitempty"`
-	Maximum              *float64           `json:"maximum,omitempty"`
+	Minimum              *json.Number       `json:"minimum,omitempty"`
+	Maximum              *json.Number       `json:"maximum,omitempty"`
 	MinItems             *int               `json:"minItems,omitempty"`
 	MaxItems             *int               `json:"maxItems,omitempty"`
 	Description          string             `json:"description,omitempty"`
@@ -63,8 +64,8 @@ type StandaloneSchema struct {
 	Enum                 []any              `json:"enum,omitempty"`
 	MinLength            *int               `json:"minLength,omitempty"`
 	MaxLength            *int               `json:"maxLength,omitempty"`
-	Minimum              *float64           `json:"minimum,omitempty"`
-	Maximum              *float64           `json:"maximum,omitempty"`
+	Minimum              *json.Number       `json:"minimum,omitempty"`
+	Maximum              *json.Number       `json:"maximum,omitempty"`
 	MinItems             *int               `json:"minItems,omitempty"`
 	MaxItems             *int               `json:"maxItems,omitempty"`
 	Defs                 map[string]*Schema `json:"$defs,omitempty"`
@@ -356,40 +357,46 @@ func applyValidateTagToSchema(s *Schema, fieldType reflect.Type, tag string) (ha
 		case "required":
 			hasRequired = true
 		case "min":
-			val, err := strconv.ParseFloat(param, 64)
-			if err != nil {
-				continue
-			}
 			switch ft.Kind() {
 			case reflect.String:
-				n := int(val)
-				s.MinLength = &n
+				if n, err := strconv.Atoi(param); err == nil {
+					s.MinLength = &n
+				}
 			case reflect.Slice, reflect.Array:
-				n := int(val)
-				s.MinItems = &n
+				if n, err := strconv.Atoi(param); err == nil {
+					s.MinItems = &n
+				}
 			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-				reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
-				reflect.Float32, reflect.Float64:
-				v := val
-				s.Minimum = &v
+				reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+				if num, ok := parseExactIntNumber(param, ft.Kind()); ok {
+					s.Minimum = num
+				}
+			case reflect.Float32, reflect.Float64:
+				if _, err := strconv.ParseFloat(param, 64); err == nil {
+					n := json.Number(param)
+					s.Minimum = &n
+				}
 			}
 		case "max":
-			val, err := strconv.ParseFloat(param, 64)
-			if err != nil {
-				continue
-			}
 			switch ft.Kind() {
 			case reflect.String:
-				n := int(val)
-				s.MaxLength = &n
+				if n, err := strconv.Atoi(param); err == nil {
+					s.MaxLength = &n
+				}
 			case reflect.Slice, reflect.Array:
-				n := int(val)
-				s.MaxItems = &n
+				if n, err := strconv.Atoi(param); err == nil {
+					s.MaxItems = &n
+				}
 			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-				reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
-				reflect.Float32, reflect.Float64:
-				v := val
-				s.Maximum = &v
+				reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+				if num, ok := parseExactIntNumber(param, ft.Kind()); ok {
+					s.Maximum = num
+				}
+			case reflect.Float32, reflect.Float64:
+				if _, err := strconv.ParseFloat(param, 64); err == nil {
+					n := json.Number(param)
+					s.Maximum = &n
+				}
 			}
 		case "oneof":
 			fields := strings.Fields(param)
@@ -425,6 +432,28 @@ func applyValidateTagToSchema(s *Schema, fieldType reflect.Type, tag string) (ha
 		}
 	}
 	return hasRequired
+}
+
+// parseExactIntNumber validates an integer validation bound and preserves its
+// exact decimal representation as json.Number so 64-bit bounds never lose
+// precision through float64 (R-02).
+func parseExactIntNumber(param string, kind reflect.Kind) (*json.Number, bool) {
+	switch kind {
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		uv, err := strconv.ParseUint(param, 10, 64)
+		if err != nil {
+			return nil, false
+		}
+		n := json.Number(strconv.FormatUint(uv, 10))
+		return &n, true
+	default:
+		iv, err := strconv.ParseInt(param, 10, 64)
+		if err != nil {
+			return nil, false
+		}
+		n := json.Number(strconv.FormatInt(iv, 10))
+		return &n, true
+	}
 }
 
 func makeNullable(s *Schema) *Schema {

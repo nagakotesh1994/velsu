@@ -794,3 +794,23 @@ func TestMigrationDialectUnlock(t *testing.T) {
 		})
 	}
 }
+
+func TestUnlockFailureDiscardsConnection(t *testing.T) {
+	// MIG-03 / MIG-05.01: when advisory unlock fails, withLockedConn must
+	// discard the physical connection via driver.ErrBadConn so a still-locked
+	// session cannot return to the pool.
+	db, state := openStubDB()
+	defer db.Close()
+	state.failUnlock = true
+
+	runner, err := New(db, PostgresDialect{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := runner.Up(context.Background(), UpOptions{}); err == nil {
+		t.Fatal("expected unlock failure error")
+	}
+	if state.closedConns.Load() == 0 {
+		t.Fatal("expected connection to be discarded when advisory unlock fails")
+	}
+}

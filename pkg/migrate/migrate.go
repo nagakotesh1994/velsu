@@ -257,16 +257,17 @@ func (r *Runner) Register(m Migration) error {
 // guarantees unlock and conn.Close run via defer on that exact same connection,
 // joins any unlock/close error without masking the original callback error, and
 // discards the physical connection via driver.ErrBadConn if foreign-key
-// restoration failed (MIG-03).
+// restoration OR advisory unlock failed (MIG-03, MIG-05.01).
 func (r *Runner) withLockedConn(ctx context.Context, fn func(conn *sql.Conn, lock LockHandle) error) (retErr error) {
 	conn, err := r.db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("migrate: acquire database connection: %w", err)
 	}
+	var discardConn bool
 	defer func() {
-		if errors.Is(retErr, ErrForeignKeyRestoreFailed) {
+		if discardConn || errors.Is(retErr, ErrForeignKeyRestoreFailed) {
 			// Force database/sql to discard the physical connection rather than
-			// returning a session whose FK check state could not be restored.
+			// returning a tainted (FK checks off or still-locked) session to the pool.
 			_ = conn.Raw(func(any) error {
 				return driver.ErrBadConn
 			})
@@ -297,6 +298,7 @@ func (r *Runner) withLockedConn(ctx context.Context, fn func(conn *sql.Conn, loc
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if unlockErr := release(unlockCtx); unlockErr != nil {
+			discardConn = true
 			retErr = errors.Join(retErr, unlockErr)
 		}
 	}()
@@ -371,24 +373,49 @@ func parseAppliedTime(raw any) time.Time {
 }
 
 // Up runs all pending migrations in ascending version order under a new batch number.
+// DryRun is strictly read-only: it acquires a plain connection without creating or
+// mutating any migration lock table (R-03).
+// When Seed is true (and not DryRun), Seed executes inside the same migration
+// lock scope (requiring MaxOpenConns != 1 to avoid pool deadlock, R-01).
 func (r *Runner) Up(ctx context.Context, opts UpOptions) ([]Action, error) {
-	var actions []Action
+	if opts.DryRun {
+		conn, err := r.db.Conn(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("migrate: acquire database connection for dry-run: %w", err)
+		}
+		defer func() {
+			if closeErr := conn.Close(); closeErr != nil {
+				r.logger.ErrorContext(ctx, "failed to close dry-run connection", slog.Any("error", closeErr))
+			}
+		}()
+		return r.upLocked(ctx, conn, nil, opts)
+	}
 
+	if opts.Seed && r.seed != nil && r.db.Stats().MaxOpenConnections == 1 {
+		return nil, errors.New("migrate: cannot run Up with Seed on a pool limited to MaxOpenConns(1); configure MaxOpenConns >= 2 so seed can execute while the migration lock is held")
+	}
+
+	var actions []Action
 	err := r.withLockedConn(ctx, func(conn *sql.Conn, lock LockHandle) error {
 		var upErr error
 		actions, upErr = r.upLocked(ctx, conn, lock, opts)
-		return upErr
-	})
-	if err != nil {
-		return actions, err
-	}
-
-	if opts.Seed && !opts.DryRun && r.seed != nil {
-		if err := r.seed(ctx, r.db); err != nil {
-			return actions, fmt.Errorf("migrate: seed failed: %w", err)
+		if upErr != nil {
+			return upErr
 		}
-	}
-	return actions, nil
+		if opts.Seed && r.seed != nil {
+			if err := verifyLockHandle(ctx, lock); err != nil {
+				return err
+			}
+			if err := r.seed(ctx, r.db); err != nil {
+				return fmt.Errorf("migrate: seed failed: %w", err)
+			}
+			if err := verifyLockHandle(ctx, lock); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return actions, err
 }
 
 // upLocked executes pending migrations on conn while the caller holds the
@@ -652,91 +679,112 @@ func (r *Runner) Status(ctx context.Context) ([]StatusEntry, error) {
 
 // Rollback reverts either the latest batch (opts.Step == 0) or exactly
 // opts.Step applied migrations in reverse version order.
+// DryRun is strictly read-only and does not create or mutate any lock table (R-03).
 func (r *Runner) Rollback(ctx context.Context, opts RollbackOptions) ([]Action, error) {
 	if opts.Step < 0 {
 		return nil, fmt.Errorf("migrate: rollback step must be >= 0, got %d", opts.Step)
 	}
 
+	if opts.DryRun {
+		conn, err := r.db.Conn(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("migrate: acquire database connection for rollback dry-run: %w", err)
+		}
+		defer func() {
+			if closeErr := conn.Close(); closeErr != nil {
+				r.logger.ErrorContext(ctx, "failed to close rollback dry-run connection", slog.Any("error", closeErr))
+			}
+		}()
+		return r.rollbackLocked(ctx, conn, nil, opts)
+	}
+
 	var actions []Action
 	err := r.withLockedConn(ctx, func(conn *sql.Conn, lock LockHandle) error {
-		if !opts.DryRun {
-			if err := verifyLockHandle(ctx, lock); err != nil {
-				return err
-			}
-			if err := r.ensureTable(ctx, conn); err != nil {
-				return err
-			}
-		}
-
-		applied, err := r.fetchAppliedOrEmpty(ctx, conn, opts.DryRun)
-		if err != nil {
-			return err
-		}
-		if len(applied) == 0 {
-			return nil
-		}
-
-		regByVer := make(map[string]Migration, len(r.migrations))
-		for _, m := range r.migrations {
-			regByVer[m.Version] = m
-		}
-
-		// Determine target records in reverse order.
-		var targets []AppliedRecord
-		if opts.Step > 0 {
-			for i := len(applied) - 1; i >= 0 && len(targets) < opts.Step; i-- {
-				targets = append(targets, applied[i])
-			}
-		} else {
-			maxBatch := 0
-			for _, rec := range applied {
-				if rec.Batch > maxBatch {
-					maxBatch = rec.Batch
-				}
-			}
-			for i := len(applied) - 1; i >= 0; i-- {
-				if applied[i].Batch == maxBatch {
-					targets = append(targets, applied[i])
-				}
-			}
-		}
-
-		// Pre-validate all targets before executing any destructive rollback.
-		for _, rec := range targets {
-			m, ok := regByVer[rec.Version]
-			if !ok {
-				return fmt.Errorf("migrate: cannot rollback %s_%s: migration source is missing", rec.Version, rec.Name)
-			}
-			if !m.HasDown {
-				return fmt.Errorf("migrate: cannot rollback %s_%s: migration is forward-only (no Down section)", rec.Version, rec.Name)
-			}
-		}
-
-		for _, rec := range targets {
-			m := regByVer[rec.Version]
-			action := Action{
-				Version:   m.Version,
-				Name:      m.Name,
-				Batch:     rec.Batch,
-				Direction: "down",
-				DryRun:    opts.DryRun,
-			}
-			if opts.DryRun {
-				actions = append(actions, action)
-				continue
-			}
-
-			if err := verifyLockHandle(ctx, lock); err != nil {
-				return err
-			}
-			if err := r.execDown(ctx, conn, lock, m); err != nil {
-				return err
-			}
-			actions = append(actions, action)
-		}
-		return nil
+		var rbErr error
+		actions, rbErr = r.rollbackLocked(ctx, conn, lock, opts)
+		return rbErr
 	})
 	return actions, err
+}
+
+func (r *Runner) rollbackLocked(ctx context.Context, conn *sql.Conn, lock LockHandle, opts RollbackOptions) ([]Action, error) {
+	var actions []Action
+	if !opts.DryRun {
+		if err := verifyLockHandle(ctx, lock); err != nil {
+			return nil, err
+		}
+		if err := r.ensureTable(ctx, conn); err != nil {
+			return nil, err
+		}
+	}
+
+	applied, err := r.fetchAppliedOrEmpty(ctx, conn, opts.DryRun)
+	if err != nil {
+		return nil, err
+	}
+	if len(applied) == 0 {
+		return nil, nil
+	}
+
+	regByVer := make(map[string]Migration, len(r.migrations))
+	for _, m := range r.migrations {
+		regByVer[m.Version] = m
+	}
+
+	// Determine target records in reverse order.
+	var targets []AppliedRecord
+	if opts.Step > 0 {
+		for i := len(applied) - 1; i >= 0 && len(targets) < opts.Step; i-- {
+			targets = append(targets, applied[i])
+		}
+	} else {
+		maxBatch := 0
+		for _, rec := range applied {
+			if rec.Batch > maxBatch {
+				maxBatch = rec.Batch
+			}
+		}
+		for i := len(applied) - 1; i >= 0; i-- {
+			if applied[i].Batch == maxBatch {
+				targets = append(targets, applied[i])
+			}
+		}
+	}
+
+	// Pre-validate all targets before executing any destructive rollback.
+	for _, rec := range targets {
+		m, ok := regByVer[rec.Version]
+		if !ok {
+			return nil, fmt.Errorf("migrate: cannot rollback %s_%s: migration source is missing", rec.Version, rec.Name)
+		}
+		if !m.HasDown {
+			return nil, fmt.Errorf("migrate: cannot rollback %s_%s: migration is forward-only (no Down section)", rec.Version, rec.Name)
+		}
+	}
+
+	for _, rec := range targets {
+		m := regByVer[rec.Version]
+		action := Action{
+			Version:   m.Version,
+			Name:      m.Name,
+			Batch:     rec.Batch,
+			Direction: "down",
+			DryRun:    opts.DryRun,
+		}
+		if opts.DryRun {
+			actions = append(actions, action)
+			continue
+		}
+
+		if err := verifyLockHandle(ctx, lock); err != nil {
+			return actions, err
+		}
+		if err := r.execDown(ctx, conn, lock, m); err != nil {
+			return actions, err
+		}
+		actions = append(actions, action)
+	}
+	return actions, nil
 }
 
 func (r *Runner) execDown(ctx context.Context, conn *sql.Conn, lock LockHandle, m Migration) error {
@@ -798,8 +846,14 @@ func (r *Runner) Fresh(ctx context.Context, opts FreshOptions) ([]Action, error)
 		if err := verifyLockHandle(ctx, lock); err != nil {
 			return err
 		}
-		if err := r.dialect.DropAllObjects(ctx, conn, r.table); err != nil {
-			return err
+		if sq, ok := r.dialect.(SQLiteDialect); ok {
+			if err := sq.dropAllObjectsFenced(ctx, conn, r.table, lock); err != nil {
+				return err
+			}
+		} else {
+			if err := r.dialect.DropAllObjects(ctx, conn, r.table); err != nil {
+				return err
+			}
 		}
 		if err := verifyLockHandle(ctx, lock); err != nil {
 			return err
@@ -815,6 +869,9 @@ func (r *Runner) Fresh(ctx context.Context, opts FreshOptions) ([]Action, error)
 			}
 			if err := r.seed(ctx, r.db); err != nil {
 				return fmt.Errorf("migrate: seed failed: %w", err)
+			}
+			if err := verifyLockHandle(ctx, lock); err != nil {
+				return err
 			}
 		}
 		return nil

@@ -9,6 +9,33 @@ jobs:
   test:
     name: Vet, Test & Build (Go ${{ matrix.go-version }})
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: velsu_ci_pg_password
+          POSTGRES_DB: velsu_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: velsu_ci_root_password
+          MYSQL_DATABASE: velsu_test
+          MYSQL_USER: velsu_test
+          MYSQL_PASSWORD: velsu_ci_mysql_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -u velsu_test -pvelsu_ci_mysql_password"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 15
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +77,9 @@ jobs:
 
       - name: Test integrations/migrate-tests
         working-directory: integrations/migrate-tests
+        env:
+          VELSU_TEST_PG_DSN: postgres://postgres:velsu_ci_pg_password@127.0.0.1:5432/velsu_test?sslmode=disable
+          VELSU_TEST_MYSQL_DSN: velsu_test:velsu_ci_mysql_password@tcp(127.0.0.1:3306)/velsu_test
         run: |
           go vet ./...
-          go test -race -v ./...
+          go test -race -v -count=1 ./...

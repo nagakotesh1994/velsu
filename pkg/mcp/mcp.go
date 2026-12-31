@@ -588,7 +588,8 @@ func (s *server) handleMessage(req *http.Request, data []byte, headerVersion, he
 		if s.cfg.Observer != nil {
 			s.cfg.Observer.RecordMCPToolStart()
 		}
-		outcome := "ok"
+		// Default to non-success ("internal") so panics never report "ok" (R-04).
+		outcome := "internal"
 		defer func() {
 			if s.cfg.Observer != nil {
 				s.cfg.Observer.RecordMCPToolEnd(params.Name, outcome, time.Since(start))
@@ -646,6 +647,7 @@ func (s *server) handleMessage(req *http.Request, data []byte, headerVersion, he
 		if version == ProtocolVersion20260728 {
 			res.ResultType = "tool_result"
 		}
+		outcome = "ok"
 		return makeRPCResult(rawID, res), true
 
 	default:

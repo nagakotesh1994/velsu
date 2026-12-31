@@ -318,3 +318,27 @@ func TestSchemaMatchesRuntime(t *testing.T) {
 		t.Fatalf("response component schema must not be mutated with additionalProperties, got %#v", resRef)
 	}
 }
+
+func TestExactIntegerSchemaBounds(t *testing.T) {
+	// R-02: 64-bit integer bounds must marshal as exact decimal JSON numbers
+	// without float64 precision loss.
+	type Bounds struct {
+		Signed   int64  `json:"signed" validate:"min=9007199254740993,max=9223372036854775807"`
+		Unsigned uint64 `json:"unsigned" validate:"min=1,max=18446744073709551615"`
+	}
+	s := BuildStandaloneSchema(reflect.TypeOf(Bounds{}))
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	body := string(raw)
+	for _, exact := range []string{
+		`"minimum":9007199254740993`,
+		`"maximum":9223372036854775807`,
+		`"maximum":18446744073709551615`,
+	} {
+		if !strings.Contains(body, exact) {
+			t.Fatalf("R-02 regression: expected exact bound %s in schema JSON, got %s", exact, body)
+		}
+	}
+}
