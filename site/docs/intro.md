@@ -1,6 +1,6 @@
 ---
 id: intro
-title: Build an API with Velsu
+title: Velsu documentation
 sidebar_label: Overview
 description: Learn how a Go handler validates JSON, returns errors and generates OpenAPI documentation.
 ---
@@ -9,18 +9,13 @@ import Link from '@docusaurus/Link';
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-<div className="docs-lead">Write a Go function. Velsu reads the JSON, checks your input and sends the response using Go’s standard HTTP server.</div>
+Velsu is a Go framework for building APIs with the standard HTTP server. You define a route and a Go function. Velsu reads the JSON, checks the input and writes the response.
 
-<div className="docs-actions">
-<Link className="docs-start" to="/docs/getting-started/quickstart">Build your first API <span aria-hidden="true">→</span></Link>
-<Link to="/docs/getting-started/installation">Install Velsu</Link>
-</div>
+If you’re new to Velsu, [install the framework](/docs/getting-started/installation) and [build your first API](/docs/getting-started/quickstart). You’ll need Go 1.26 or newer.
 
 ## How a request works
 
-This endpoint greets someone by name. Switch tabs to see what happens when the name is valid, too short, or missing from the JSON.
-
-<div className="endpoint"><b>POST</b> /greet</div>
+Consider a simple `POST /greet` endpoint. The `Name` field is required and must contain at least two characters. Select a response tab to see how the rule affects the result.
 
 <Tabs>
 <TabItem value="go" label="Go handler">

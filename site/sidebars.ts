@@ -15,13 +15,20 @@ const sidebars: SidebarsConfig = {
     },
     {
       type: 'category',
-      label: 'Core Guides',
+      label: 'The basics',
       collapsed: false,
       items: [
         'guides/routing-and-groups',
         'guides/middleware',
         'guides/typed-handlers',
         'guides/validation-and-errors',
+      ],
+    },
+    {
+      type: 'category',
+      label: 'API features',
+      collapsed: false,
+      items: [
         'guides/openapi',
         'guides/mcp',
         'guides/sse-and-shutdown',

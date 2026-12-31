@@ -20,7 +20,7 @@
     "@docusaurus/preset-classic": "3.10.2",
     "@docusaurus/theme-mermaid": "^3.10.2",
     "@easyops-cn/docusaurus-search-local": "^0.55.3",
-    "@fontsource-variable/inter": "^6.0.2",
+    "@fontsource-variable/dm-sans": "^6.0.2",
     "@fontsource-variable/jetbrains-mono": "^6.0.2",
     "@mdx-js/react": "^3.0.0",
     "clsx": "^2.0.0",
