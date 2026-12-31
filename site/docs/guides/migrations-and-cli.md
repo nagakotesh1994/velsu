@@ -3,10 +3,6 @@ id: migrations-and-cli
 title: Database Migrations & CLI
 ---
 
-:::note Working Tree Status
-`pkg/migrate`, `cmd/velsu`, `examples/migrations`, and `integrations/migrate-tests` are implemented and verified locally in the working tree (pending commit/push to `main`).
-:::
-
 `pkg/migrate` is a zero-dependency, Laravel-inspired SQL and Go migration engine built strictly on Go's standard `database/sql` and `io/fs` (`embed.FS` or `os.DirFS`).
 
 ## Dialects & Static Driver Model

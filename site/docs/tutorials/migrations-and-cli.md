@@ -3,10 +3,6 @@ id: migrations-and-cli
 title: "07. Database Migrations & CLI"
 ---
 
-:::note Working Tree Status
-`pkg/migrate`, `cmd/velsu`, `examples/migrations`, and `integrations/migrate-tests` exist in the current local working tree (verified against real pure-Go SQLite, pending commit/push to `main`).
-:::
-
 ## What You'll Build
 
 Timestamped SQL migrations created with `cmd/velsu` and executed inside your compiled Go application binary via `migrate.RunCLI(...)` and `embed.FS`.

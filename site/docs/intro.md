@@ -11,7 +11,7 @@ Named after Lord Kartikeya's *Shakti Vel* spear—focused, fast, and minimal.
 ## Project Status
 
 :::info Pre-Release / Active Development
-Velsu is currently **pre-release software** licensed under **Apache 2.0**. Core Phases 1–4, the security hardening batch (`V-001`–`V-012`), and the dual-version MCP engine are committed at `97234ac` and passing `go vet`, `go test -race -cover`, and `go build` in GitHub Actions CI. `pkg/migrate`, `cmd/velsu`, and `integrations/migrate-tests` exist in the current local working tree (pending commit/push).
+Velsu is currently **pre-release software** licensed under **Apache 2.0**. Core Phases 1–4, the security hardening batch (`V-001`–`V-012`), the dual-version MCP engine, `pkg/migrate`, `cmd/velsu`, `integrations/mcpsdk`, and `integrations/migrate-tests` are pushed to `main` (`03c36ec`) and passing `go vet`, `go test -race -cover`, and `go build` in GitHub Actions CI.
 :::
 
 ## Design Philosophy

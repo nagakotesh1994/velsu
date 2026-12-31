@@ -86,7 +86,7 @@ const features: FeatureItem[] = [
 ];
 
 export default function Home(): ReactNode {
-  const logoSrc = useBaseUrl('/img/velsu-icon.svg');
+  const logoSrc = useBaseUrl('/img/velsu-icon-192.png');
 
   return (
     <Layout
@@ -168,7 +168,7 @@ export default function Home(): ReactNode {
                   <li><code>pkg/validate</code> & <code>pkg/openapi</code> — Validation & OpenAPI 3.1</li>
                   <li><code>pkg/mcp</code> — Dual-version MCP (<code>2025-03-26</code> & <code>2026-07-28</code>)</li>
                   <li><code>pkg/telemetry</code> — Atomic metrics & Prometheus exposition</li>
-                  <li><code>pkg/migrate</code> & <code>cmd/velsu</code> — Migrations & CLI <em>(local uncommitted in working tree)</em></li>
+                  <li><code>pkg/migrate</code> & <code>cmd/velsu</code> — SQL/Go migrations & CLI</li>
                 </ul>
               </div>
               <div className={`${styles.archBox} ${styles.archBoxCyan}`}>

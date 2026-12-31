@@ -7,7 +7,34 @@ import type * as Preset from '@docusaurus/preset-classic';
 const config: Config = {
   title: 'Velsu',
   tagline: 'Zero-dependency, type-safe, AI-native Go API framework on net/http',
-  favicon: 'img/favicon.svg',
+  favicon: 'img/favicon-32x32.png',
+
+  headTags: [
+    {
+      tagName: 'link',
+      attributes: {
+        rel: 'icon',
+        type: 'image/png',
+        sizes: '16x16',
+        href: '/velsu/img/favicon-16x16.png',
+      },
+    },
+    {
+      tagName: 'link',
+      attributes: {
+        rel: 'apple-touch-icon',
+        sizes: '180x180',
+        href: '/velsu/img/apple-touch-icon.png',
+      },
+    },
+    {
+      tagName: 'link',
+      attributes: {
+        rel: 'manifest',
+        href: '/velsu/site.webmanifest',
+      },
+    },
+  ],
 
   future: {
     v4: true,
@@ -64,6 +91,7 @@ const config: Config = {
   ],
 
   themeConfig: {
+    image: 'img/velsu-icon-512.png',
     colorMode: {
       defaultMode: 'dark',
       disableSwitch: false,
@@ -72,8 +100,8 @@ const config: Config = {
     navbar: {
       title: 'Velsu',
       logo: {
-        alt: 'Velsu Icon',
-        src: 'img/velsu-icon.svg',
+        alt: 'Velsu Logo',
+        src: 'img/velsu-icon-192.png',
       },
       items: [
         {

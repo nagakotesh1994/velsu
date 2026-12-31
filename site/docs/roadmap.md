@@ -14,7 +14,7 @@ Velsu evolves strictly one verified phase at a time while preserving **0 externa
 - **Dual-version MCP (`pkg/mcp`):** `2025-03-26` (Streamable HTTP batches + caller-scoped `notifications/cancelled`) and stateless `2026-07-28` (`server/discover`, `_meta`, `Mcp-Method`/`Mcp-Name`, `resultType`, no `Mcp-Session-Id`). Enforces Origin allowlist (`403`), `Authenticator` (`401`), `ToolAuthorizer`, unified REST+MCP `Authorizer`, strict single-JSON parsing, exact raw IDs (`9007199254740993`), and unique tool names. Verified against official `github.com/modelcontextprotocol/go-sdk v1.9.1` in `integrations/mcpsdk/`.
 - **Observability (`pkg/telemetry`):** Atomic HTTP metrics, bounded method cardinality (`OTHER`), `r.Pattern` route bucketing, Prometheus text exposition, and optional `Hook` interface.
 
-### Present Locally in Working Tree (Pending Commit/Push)
+### Database Migrations & CLI (Committed at `03c36ec`, CI Green)
 - **`pkg/migrate` & `cmd/velsu`:** Zero-dep SQL/Go migration engine (`PostgresDialect`, `SQLiteDialect`, `MySQLDialect`), single-connection advisory locks, LF-normalized SHA-256 checksums, drift detection, batch/`--step` rollback, production guards, `RedactDSN`, and reusable `RunCLI`.
 - **`integrations/migrate-tests`:** Isolated module passing real `modernc.org/sqlite v1.64.0` + CLI end-to-end tests, plus optional PostgreSQL tests (`pgx/v5 v5.14.1`, skipped unless `VELSU_TEST_PG_DSN` is set).
 

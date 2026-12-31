@@ -27,7 +27,7 @@ Core `go.mod` must remain strictly **zero-dependency** (Go standard library only
 - [x] **Dual-Version MCP Engine (`pkg/mcp`):** Exact raw JSON-RPC 2.0 ID validation/preservation (`9007199254740993`), `2025-03-26` batch arrays + caller-scoped `notifications/cancelled`, stateless `2026-07-28` (`server/discover`, `_meta`, `Mcp-Method`/`Mcp-Name`, `resultType`, no `Mcp-Session-Id`), and self-audit write-error logging fixes.
 - [x] **MCP SDK Interop (`integrations/mcpsdk`):** Isolated Go module passing against official `github.com/modelcontextprotocol/go-sdk v1.9.1`.
 
-### Database Migrations & CLI (Implemented Locally — Uncommitted)
+### Database Migrations & CLI (Commit `03c36ec` — Verified Green with `-race` in CI Run `52933580251`)
 - [x] **`pkg/migrate`:** Zero-dep SQL/Go migration engine (`PostgresDialect`, `SQLiteDialect`, `MySQLDialect`), strict identifier & slug validation, LF-normalized SHA-256 checksums & drift detection, dedicated `*sql.Conn` advisory locks with `defer` + `errors.Join`, `DryRun`, `Seed` hook, `Fresh` production guards, quote/comment/`$$...$$`-aware `SplitStatements`, reusable `RunCLI`, and `RedactDSN`.
 - [x] **`cmd/velsu` & `examples/migrations`:** Standalone zero-dep CLI (`make:migration`, `version`, `help`) and `embed.FS` + `migrate.RunCLI` wiring example.
 - [x] **`integrations/migrate-tests`:** Isolated module passing real pure-Go SQLite (`modernc.org/sqlite v1.64.0`) + CLI tests, plus optional real PostgreSQL suite (`pgx/v5 v5.14.1`, skipped when `VELSU_TEST_PG_DSN` is unset).
