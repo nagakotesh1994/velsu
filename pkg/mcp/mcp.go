@@ -6,8 +6,6 @@ package mcp
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,10 +80,14 @@ type Config struct {
 	// invoking the tool handler (in addition to route/group Authorizers).
 	ToolAuthorizer func(ctx context.Context, toolName string) error
 
-	// CancelScope optionally returns a caller-isolation key for matching
-	// notifications/cancelled against in-flight request IDs. When nil, a
-	// SHA-256 hash of Authorization (or Mcp-Session-Id when present) is used
-	// so distinct authenticated callers cannot cancel each other's requests.
+	// CancelScope returns a caller-isolation key derived from a verified
+	// principal or trusted session binding in ctx for matching
+	// notifications/cancelled against in-flight request IDs.
+	//
+	// For security (SEC-02), cross-request notifications/cancelled is disabled
+	// for anonymous/unbound callers (when CancelScope is nil or returns "").
+	// Raw Authorization and Mcp-Session-Id headers are never hashed as scope.
+	// Per-request HTTP disconnect cancellation always remains active.
 	CancelScope func(ctx context.Context) string
 }
 
@@ -193,7 +195,9 @@ func ValidateTools(r router.Registrar) error {
 }
 
 func collectTools(r router.Registrar) ([]registeredTool, error) {
-	routes := r.BaseRouter().Routes()
+	base := r.BaseRouter()
+	hasRootMW := base.HasRootMiddleware()
+	routes := base.Routes()
 	out := make([]registeredTool, 0)
 	seen := make(map[string]string)
 
@@ -202,6 +206,9 @@ func collectTools(r router.Registrar) ([]registeredTool, error) {
 			continue
 		}
 		name := router.ResolveMCPToolName(rt)
+		if hasRootMW && !rt.HasAuthorizer && !rt.AllowPublicMCP {
+			return nil, fmt.Errorf("mcp: tool %q (pattern %q) is exposed with root HTTP middleware but declares neither Authorizer nor AllowPublicMCP", name, rt.Pattern)
+		}
 		if prev, exists := seen[name]; exists {
 			return nil, fmt.Errorf("mcp: duplicate tool name %q (patterns %q and %q)", name, prev, rt.Pattern)
 		}
@@ -433,10 +440,10 @@ func (s *server) handleMessage(req *http.Request, data []byte, headerVersion, he
 		return makeRPCError(rawID, errCodeInvalidParams, err.Error()), true
 	}
 
-	scope := s.deriveCancelScope(req)
+	scope, trackable := s.deriveCancelScope(req)
 
 	if isNotification {
-		if rpcReq.Method == "notifications/cancelled" {
+		if rpcReq.Method == "notifications/cancelled" && trackable {
 			var cp cancelParams
 			if err := json.Unmarshal(rpcReq.Params, &cp); err == nil {
 				if targetID, targetIsNotif, ok := validateRPCID(cp.RequestID); ok && !targetIsNotif {
@@ -506,9 +513,16 @@ func (s *server) handleMessage(req *http.Request, data []byte, headerVersion, he
 			return makeRPCError(rawID, errCodeInvalidParams, "unknown tool: "+params.Name), true
 		}
 
-		// Track (scope, requestID) so notifications/cancelled or HTTP disconnect
-		// aborts only the caller's own in-flight execution.
-		callCtx, cleanup := s.cancels.track(req.Context(), scope, rawID)
+		// Track (trustedScope, requestID) so notifications/cancelled or HTTP
+		// disconnect aborts only the caller's own in-flight execution.
+		// Anonymous callers (trackable == false) still get req.Context() cancel.
+		callCtx, cleanup, err := s.cancels.track(req.Context(), scope, rawID)
+		if err != nil {
+			if errors.Is(err, errDuplicateRequestID) {
+				return makeRPCError(rawID, errCodeInvalidRequest, "duplicate active request id"), true
+			}
+			return makeRPCError(rawID, -32000, "server busy: too many active requests"), true
+		}
 		defer cleanup()
 
 		if s.cfg.ToolAuthorizer != nil {
@@ -612,19 +626,15 @@ func (s *server) buildToolError(ctx context.Context, rawID json.RawMessage, tool
 	})
 }
 
-func (s *server) deriveCancelScope(req *http.Request) string {
-	if s.cfg.CancelScope != nil {
-		return s.cfg.CancelScope(req.Context())
+func (s *server) deriveCancelScope(req *http.Request) (string, bool) {
+	if s.cfg.CancelScope == nil {
+		return "", false
 	}
-	if auth := req.Header.Get("Authorization"); auth != "" {
-		sum := sha256.Sum256([]byte("auth:" + auth))
-		return hex.EncodeToString(sum[:])
+	scope := s.cfg.CancelScope(req.Context())
+	if scope == "" {
+		return "", false
 	}
-	if sid := req.Header.Get("Mcp-Session-Id"); sid != "" {
-		sum := sha256.Sum256([]byte("sid:" + sid))
-		return hex.EncodeToString(sum[:])
-	}
-	return ""
+	return scope, true
 }
 
 func (s *server) writeJSON(w http.ResponseWriter, req *http.Request, payload any) {

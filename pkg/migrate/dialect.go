@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -10,12 +11,25 @@ import (
 	"hash/fnv"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // DefaultTable is the default schema tracking table name.
 const DefaultTable = "velsu_migrations"
 
-var tableNameRegex = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+// ErrForeignKeyRestoreFailed is returned (joined with any primary drop error)
+// when restoring foreign-key enforcement fails at the end of DropAllObjects.
+// Note: outside a database/sql/driver implementation, callers holding *sql.Conn
+// cannot inject driver.ErrBadConn directly to force the pool to discard the
+// physical connection. Callers must surface this error loudly and avoid
+// assuming foreign-key checks remain enabled on that connection.
+var ErrForeignKeyRestoreFailed = errors.New("migrate: failed to restore foreign key setting")
+
+var (
+	tableNameRegex         = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	sqliteLockLease        = 5 * time.Minute
+	sqliteLockPollInterval = 10 * time.Millisecond
+)
 
 // ValidateTableName ensures the tracking table identifier is strictly alphanumeric
 // with underscores to prevent SQL injection via configurable table names.
@@ -169,41 +183,164 @@ func (SQLiteDialect) MaxBatchSQL(table string) string {
 	return fmt.Sprintf(`SELECT COALESCE(MAX(batch), 0) FROM %s`, quoteDouble(table))
 }
 
-func (SQLiteDialect) AcquireLock(_ context.Context, _ *sql.Conn, _ string) (func(context.Context) error, error) {
-	return func(context.Context) error { return nil }, nil
+// AcquireLock serializes migrations across independent processes and connections
+// using an atomic lease row in "<tableName>_lock" via autocommit SQL statements
+// so it does not conflict with per-migration conn.BeginTx transactions.
+//
+// Trade-off: stale locks left by crashed processes are reclaimed automatically
+// after sqliteLockLease (default 5m). Individual migrations running longer than
+// sqliteLockLease should ensure they complete within the lease window.
+func (SQLiteDialect) AcquireLock(ctx context.Context, conn *sql.Conn, table string) (func(context.Context) error, error) {
+	if err := ValidateTableName(table); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("migrate: acquire sqlite lock: %w", err)
+	}
+
+	lockTable := table + "_lock"
+	quoted := quoteDouble(lockTable)
+	createSQL := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	owner TEXT NOT NULL,
+	acquired_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL
+)`, quoted)
+
+	for {
+		_, err := conn.ExecContext(ctx, createSQL)
+		if err == nil {
+			break
+		}
+		if !isSQLiteBusyError(err) || ctx.Err() != nil {
+			return nil, fmt.Errorf("migrate: ensure sqlite lock table %q: %w", lockTable, err)
+		}
+		if err := waitPoll(ctx, sqliteLockPollInterval); err != nil {
+			return nil, fmt.Errorf("migrate: acquire sqlite lock %q: %w", lockTable, err)
+		}
+	}
+
+	var rnd [16]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return nil, fmt.Errorf("migrate: generate sqlite lock owner: %w", err)
+	}
+	owner := hex.EncodeToString(rnd[:])
+
+	claimSQL := fmt.Sprintf(`INSERT INTO %s (id, owner, acquired_at, expires_at)
+VALUES (1, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	owner = excluded.owner,
+	acquired_at = excluded.acquired_at,
+	expires_at = excluded.expires_at
+WHERE %s.expires_at <= excluded.acquired_at`, quoted, quoted)
+
+	for {
+		now := time.Now().UTC().UnixNano()
+		expires := now + sqliteLockLease.Nanoseconds()
+		res, err := conn.ExecContext(ctx, claimSQL, owner, now, expires)
+		if err != nil {
+			if !isSQLiteBusyError(err) || ctx.Err() != nil {
+				return nil, fmt.Errorf("migrate: acquire sqlite lock %q: %w", lockTable, err)
+			}
+		} else if affected, affErr := res.RowsAffected(); affErr == nil && affected == 1 {
+			releaseSQL := fmt.Sprintf(`DELETE FROM %s WHERE id = 1 AND owner = ?`, quoted)
+			return func(unlockCtx context.Context) error {
+				for {
+					_, delErr := conn.ExecContext(unlockCtx, releaseSQL, owner)
+					if delErr == nil {
+						return nil
+					}
+					if !isSQLiteBusyError(delErr) || unlockCtx.Err() != nil {
+						return fmt.Errorf("migrate: release sqlite lock %q: %w", lockTable, delErr)
+					}
+					if waitErr := waitPoll(unlockCtx, sqliteLockPollInterval); waitErr != nil {
+						return fmt.Errorf("migrate: release sqlite lock %q: %w", lockTable, errors.Join(delErr, waitErr))
+					}
+				}
+			}, nil
+		}
+		if err := waitPoll(ctx, sqliteLockPollInterval); err != nil {
+			return nil, fmt.Errorf("migrate: timed out acquiring sqlite lock %q: %w", lockTable, err)
+		}
+	}
 }
 
-func (SQLiteDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, _ string) error {
-	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
-		return fmt.Errorf("migrate: disable sqlite foreign keys: %w", err)
+func isSQLiteBusyError(err error) bool {
+	if err == nil {
+		return false
 	}
-	var restoreErr error
-	defer func() {
-		if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
-			restoreErr = fmt.Errorf("migrate: re-enable sqlite foreign keys: %w", err)
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked")
+}
+
+func waitPoll(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// DropAllObjects drops all user views and tables in SQLite while preserving the
+// active migration lock table (<excludeTable>_lock) so Fresh retains exclusivity
+// continuously across drop and rebuild.
+//
+// Foreign-key restoration uses a named return and a bounded non-canceled context
+// (context.WithoutCancel + 5s timeout) so restoration errors are never dropped.
+// Note: Go's database/sql does not allow callers outside a driver to mark an
+// arbitrary *sql.Conn as driver.ErrBadConn on restore failure; callers must
+// treat ErrForeignKeyRestoreFailed as fatal for that connection.
+func (SQLiteDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, excludeTable string) (retErr error) {
+	var prevFK int64
+	if err := conn.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&prevFK); err != nil {
+		return fmt.Errorf("migrate: read sqlite foreign_keys setting: %w", err)
+	}
+	if prevFK != 0 {
+		if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+			return fmt.Errorf("migrate: disable sqlite foreign keys: %w", err)
 		}
-	}()
+		defer func() {
+			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if _, err := conn.ExecContext(restoreCtx, `PRAGMA foreign_keys = ON`); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("%w: sqlite foreign_keys=%d: %w", ErrForeignKeyRestoreFailed, prevFK, err))
+			}
+		}()
+	}
+
+	lockTable := ""
+	if excludeTable != "" {
+		lockTable = excludeTable + "_lock"
+	}
 
 	views, err := queryStrings(ctx, conn, `SELECT name FROM sqlite_master WHERE type = 'view' AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
-		return errors.Join(fmt.Errorf("migrate: list sqlite views: %w", err), restoreErr)
+		return fmt.Errorf("migrate: list sqlite views: %w", err)
 	}
 	for _, v := range views {
 		if _, err := conn.ExecContext(ctx, `DROP VIEW IF EXISTS `+quoteDouble(v)); err != nil {
-			return errors.Join(fmt.Errorf("migrate: drop sqlite view %q: %w", v, err), restoreErr)
+			return fmt.Errorf("migrate: drop sqlite view %q: %w", v, err)
 		}
 	}
 
 	tables, err := queryStrings(ctx, conn, `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
-		return errors.Join(fmt.Errorf("migrate: list sqlite tables: %w", err), restoreErr)
+		return fmt.Errorf("migrate: list sqlite tables: %w", err)
 	}
 	for _, tbl := range tables {
+		if lockTable != "" && tbl == lockTable {
+			continue
+		}
 		if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS `+quoteDouble(tbl)); err != nil {
-			return errors.Join(fmt.Errorf("migrate: drop sqlite table %q: %w", tbl, err), restoreErr)
+			return fmt.Errorf("migrate: drop sqlite table %q: %w", tbl, err)
 		}
 	}
-	return restoreErr
+	return nil
 }
 
 // MySQLDialect targets MySQL / MariaDB using ? placeholders and GET_LOCK /
@@ -260,37 +397,51 @@ func (MySQLDialect) AcquireLock(ctx context.Context, conn *sql.Conn, table strin
 	}, nil
 }
 
-func (MySQLDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, _ string) error {
-	if _, err := conn.ExecContext(ctx, `SET FOREIGN_KEY_CHECKS = 0`); err != nil {
-		return fmt.Errorf("migrate: disable mysql foreign key checks: %w", err)
+// DropAllObjects drops all views and base tables in the current MySQL database.
+// It reads and restores the prior @@SESSION.foreign_key_checks value using a
+// named return and a bounded non-canceled context (context.WithoutCancel + 5s
+// timeout) so restoration errors are never lost.
+// Note: Go's database/sql does not allow callers outside a driver to mark an
+// arbitrary *sql.Conn as driver.ErrBadConn on restore failure; callers must
+// treat ErrForeignKeyRestoreFailed as fatal for that connection.
+func (MySQLDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, _ string) (retErr error) {
+	var prevFK int64
+	if err := conn.QueryRowContext(ctx, `SELECT @@SESSION.foreign_key_checks`).Scan(&prevFK); err != nil {
+		return fmt.Errorf("migrate: read mysql foreign_key_checks setting: %w", err)
 	}
-	var restoreErr error
-	defer func() {
-		if _, err := conn.ExecContext(ctx, `SET FOREIGN_KEY_CHECKS = 1`); err != nil {
-			restoreErr = fmt.Errorf("migrate: re-enable mysql foreign key checks: %w", err)
+	if prevFK != 0 {
+		if _, err := conn.ExecContext(ctx, `SET FOREIGN_KEY_CHECKS = 0`); err != nil {
+			return fmt.Errorf("migrate: disable mysql foreign key checks: %w", err)
 		}
-	}()
+		defer func() {
+			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if _, err := conn.ExecContext(restoreCtx, `SET FOREIGN_KEY_CHECKS = 1`); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("%w: mysql foreign_key_checks=%d: %w", ErrForeignKeyRestoreFailed, prevFK, err))
+			}
+		}()
+	}
 
 	views, err := queryStrings(ctx, conn, `SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'VIEW'`)
 	if err != nil {
-		return errors.Join(fmt.Errorf("migrate: list mysql views: %w", err), restoreErr)
+		return fmt.Errorf("migrate: list mysql views: %w", err)
 	}
 	for _, v := range views {
 		if _, err := conn.ExecContext(ctx, `DROP VIEW IF EXISTS `+quoteBacktick(v)); err != nil {
-			return errors.Join(fmt.Errorf("migrate: drop mysql view %q: %w", v, err), restoreErr)
+			return fmt.Errorf("migrate: drop mysql view %q: %w", v, err)
 		}
 	}
 
 	tables, err := queryStrings(ctx, conn, `SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'`)
 	if err != nil {
-		return errors.Join(fmt.Errorf("migrate: list mysql tables: %w", err), restoreErr)
+		return fmt.Errorf("migrate: list mysql tables: %w", err)
 	}
 	for _, tbl := range tables {
 		if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS `+quoteBacktick(tbl)); err != nil {
-			return errors.Join(fmt.Errorf("migrate: drop mysql table %q: %w", tbl, err), restoreErr)
+			return fmt.Errorf("migrate: drop mysql table %q: %w", tbl, err)
 		}
 	}
-	return restoreErr
+	return nil
 }
 
 func mysqlLockName(table string) string {

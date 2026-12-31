@@ -21,21 +21,28 @@ type recordedOp struct {
 	op     string
 	query  string
 	args   []any
+	ctxErr error
 }
 
 type stubDB struct {
-	mu           sync.Mutex
-	nextConnID   atomic.Int64
-	ops          []recordedOp
-	applied      []AppliedRecord
-	failOnSubstr string
-	failUnlock   bool
+	mu             sync.Mutex
+	nextConnID     atomic.Int64
+	ops            []recordedOp
+	applied        []AppliedRecord
+	failOnSubstr   string
+	failErr        error
+	failUnlock     bool
+	failFKRestore  bool
+	fkRestoreErr   error
+	prevFKValue    int64
+	cancelOnSubstr string
+	cancelFunc     context.CancelFunc
 }
 
-func (s *stubDB) record(connID int64, op, query string, args ...any) {
+func (s *stubDB) record(connID int64, op, query string, ctxErr error, args ...any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.ops = append(s.ops, recordedOp{connID: connID, op: op, query: query, args: args})
+	s.ops = append(s.ops, recordedOp{connID: connID, op: op, query: query, ctxErr: ctxErr, args: args})
 }
 
 func (s *stubDB) snapshotOps() []recordedOp {
@@ -71,21 +78,33 @@ func (c *stubConn) Begin() (driver.Tx, error)           { return c.BeginTx(conte
 
 func (c *stubConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	c.inTx = true
-	c.state.record(c.id, "BEGIN", "")
+	c.state.record(c.id, "BEGIN", "", nil)
 	return &stubTx{conn: c}, nil
 }
 
-func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+func (c *stubConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	rawArgs := make([]any, len(args))
 	for i, a := range args {
 		rawArgs[i] = a.Value
 	}
-	c.state.record(c.id, "EXEC", query, rawArgs...)
+	c.state.record(c.id, "EXEC", query, ctx.Err(), rawArgs...)
 
+	if c.state.cancelOnSubstr != "" && strings.Contains(query, c.state.cancelOnSubstr) && c.state.cancelFunc != nil {
+		c.state.cancelFunc()
+	}
+	if c.state.failFKRestore && (strings.Contains(query, "foreign_keys = ON") || strings.Contains(query, "FOREIGN_KEY_CHECKS = 1")) {
+		if c.state.fkRestoreErr != nil {
+			return nil, c.state.fkRestoreErr
+		}
+		return nil, errors.New("simulated FK restore failure")
+	}
 	if c.state.failUnlock && (strings.Contains(query, "pg_advisory_unlock") || strings.Contains(query, "RELEASE_LOCK")) {
 		return nil, errors.New("unlock connection hiccup")
 	}
 	if c.state.failOnSubstr != "" && strings.Contains(query, c.state.failOnSubstr) {
+		if c.state.failErr != nil {
+			return nil, c.state.failErr
+		}
 		return nil, errors.New("simulated SQL failure")
 	}
 
@@ -115,10 +134,19 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 	return driver.RowsAffected(1), nil
 }
 
-func (c *stubConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
-	c.state.record(c.id, "QUERY", query)
+func (c *stubConn) QueryContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.state.record(c.id, "QUERY", query, ctx.Err())
+	if strings.Contains(query, "PRAGMA foreign_keys") || strings.Contains(strings.ToLower(query), "foreign_key_checks") {
+		return &stubRows{cols: []string{"fk"}, rows: [][]driver.Value{{c.state.prevFKValue}}}, nil
+	}
 	if strings.Contains(query, "GET_LOCK") {
 		return &stubRows{cols: []string{"locked"}, rows: [][]driver.Value{{int64(1)}}}, nil
+	}
+	if strings.Contains(query, "sqlite_master") && strings.Contains(query, "type = 'table'") {
+		return &stubRows{cols: []string{"name"}, rows: [][]driver.Value{{"victim_table"}}}, nil
+	}
+	if strings.Contains(query, "information_schema.tables") && strings.Contains(query, "BASE TABLE") {
+		return &stubRows{cols: []string{"table_name"}, rows: [][]driver.Value{{"victim_table"}}}, nil
 	}
 	if strings.Contains(query, "SELECT version, name, batch, checksum, applied_at") {
 		c.state.mu.Lock()
@@ -136,13 +164,13 @@ type stubTx struct{ conn *stubConn }
 
 func (t *stubTx) Commit() error {
 	t.conn.inTx = false
-	t.conn.state.record(t.conn.id, "COMMIT", "")
+	t.conn.state.record(t.conn.id, "COMMIT", "", nil)
 	return nil
 }
 
 func (t *stubTx) Rollback() error {
 	t.conn.inTx = false
-	t.conn.state.record(t.conn.id, "ROLLBACK", "")
+	t.conn.state.record(t.conn.id, "ROLLBACK", "", nil)
 	return nil
 }
 
@@ -415,5 +443,210 @@ func TestProductionFreshGuardAndTableNameSQLi(t *testing.T) {
 	}
 	if _, err := runner.Fresh(context.Background(), FreshOptions{AllowDestructive: true}); err == nil {
 		t.Fatal("expected Fresh in production without Force to fail")
+	}
+}
+
+type lockTrackingDialect struct {
+	Dialect
+	mu             sync.Mutex
+	lockHeld       atomic.Bool
+	acquires       atomic.Int64
+	releases       atomic.Int64
+	droppedCh      chan struct{}
+	releaseUpCh    chan struct{}
+	secondBlocked  atomic.Bool
+}
+
+func (d *lockTrackingDialect) AcquireLock(ctx context.Context, conn *sql.Conn, table string) (func(context.Context) error, error) {
+	d.acquires.Add(1)
+	for !d.lockHeld.CompareAndSwap(false, true) {
+		d.secondBlocked.Store(true)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	return func(context.Context) error {
+		d.releases.Add(1)
+		d.lockHeld.Store(false)
+		return nil
+	}, nil
+}
+
+func (d *lockTrackingDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, exclude string) error {
+	d.mu.Lock()
+	ch := d.droppedCh
+	d.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+	return nil
+}
+
+func TestFreshHoldsLock(t *testing.T) {
+	// MIG-02 regression: Fresh must hold a single migration lock continuously
+	// across DropAllObjects and Up execution (never release and reacquire).
+	db, _ := openStubDB()
+	defer db.Close()
+
+	dropped := make(chan struct{})
+	releaseUp := make(chan struct{})
+	d := &lockTrackingDialect{
+		Dialect:     PostgresDialect{},
+		droppedCh:   dropped,
+		releaseUpCh: releaseUp,
+	}
+
+	r1, err := New(db, d)
+	if err != nil {
+		t.Fatalf("New r1: %v", err)
+	}
+	_ = r1.Register(Migration{
+		Version: "20261231081500",
+		Name:    "rebuild",
+		UpFunc: func(ctx context.Context, exec Execer) error {
+			<-releaseUp
+			return nil
+		},
+	})
+
+	r2, err := New(db, d)
+	if err != nil {
+		t.Fatalf("New r2: %v", err)
+	}
+
+	freshDone := make(chan error, 1)
+	go func() {
+		_, err := r1.Fresh(context.Background(), FreshOptions{})
+		freshDone <- err
+	}()
+
+	<-dropped
+
+	// Attempt to acquire the lock from a second runner while Fresh is between drop and Up completion.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	_, secondErr := r2.Up(shortCtx, UpOptions{})
+	close(releaseUp)
+
+	if err := <-freshDone; err != nil {
+		t.Fatalf("Fresh failed: %v", err)
+	}
+	if secondErr == nil {
+		t.Fatal("MIG-02 regression: second runner acquired lock between Fresh drop and rebuild")
+	}
+	if got := d.acquires.Load(); got != 2 {
+		// Expected: 1 acquire for Fresh + 1 blocked acquire attempt from r2.
+		t.Fatalf("expected Fresh to acquire lock once (total acquires=2 with r2), got %d", got)
+	}
+}
+
+func TestForeignKeyRestoreError(t *testing.T) {
+	// MIG-03 regression: FK restore errors must never be silently dropped,
+	// must join with primary drop errors, and must run with a non-canceled context.
+	sentinelDrop := errors.New("drop table boom")
+	sentinelRestore := errors.New("fk restore boom")
+
+	dialects := []struct {
+		name        string
+		dialect     Dialect
+		restoreSub  string
+	}{
+		{name: "sqlite", dialect: SQLiteDialect{}, restoreSub: "PRAGMA foreign_keys = ON"},
+		{name: "mysql", dialect: MySQLDialect{}, restoreSub: "SET FOREIGN_KEY_CHECKS = 1"},
+	}
+
+	for _, tc := range dialects {
+		t.Run(tc.name+"/restore failure alone", func(t *testing.T) {
+			db, state := openStubDB()
+			defer db.Close()
+			state.prevFKValue = 1
+			state.failFKRestore = true
+			state.fkRestoreErr = sentinelRestore
+
+			conn, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatalf("db.Conn: %v", err)
+			}
+			defer conn.Close()
+
+			err = tc.dialect.DropAllObjects(context.Background(), conn, DefaultTable)
+			if !errors.Is(err, sentinelRestore) || !errors.Is(err, ErrForeignKeyRestoreFailed) {
+				t.Fatalf("MIG-03 regression: expected restore error %v and ErrForeignKeyRestoreFailed, got %v", sentinelRestore, err)
+			}
+		})
+
+		t.Run(tc.name+"/drop and restore errors both preserved", func(t *testing.T) {
+			db, state := openStubDB()
+			defer db.Close()
+			state.prevFKValue = 1
+			state.failOnSubstr = "DROP TABLE"
+			state.failErr = sentinelDrop
+			state.failFKRestore = true
+			state.fkRestoreErr = sentinelRestore
+
+			conn, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatalf("db.Conn: %v", err)
+			}
+			defer conn.Close()
+
+			err = tc.dialect.DropAllObjects(context.Background(), conn, DefaultTable)
+			if !errors.Is(err, sentinelDrop) || !errors.Is(err, sentinelRestore) || !errors.Is(err, ErrForeignKeyRestoreFailed) {
+				t.Fatalf("MIG-03 regression: expected joined drop+restore errors, got %v", err)
+			}
+		})
+
+		t.Run(tc.name+"/prior FK disabled is not forced ON", func(t *testing.T) {
+			db, state := openStubDB()
+			defer db.Close()
+			state.prevFKValue = 0
+
+			conn, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatalf("db.Conn: %v", err)
+			}
+			defer conn.Close()
+
+			if err := tc.dialect.DropAllObjects(context.Background(), conn, DefaultTable); err != nil {
+				t.Fatalf("DropAllObjects: %v", err)
+			}
+			for _, op := range state.snapshotOps() {
+				if strings.Contains(op.query, tc.restoreSub) {
+					t.Fatalf("expected prior FK=0 not to force %q", tc.restoreSub)
+				}
+			}
+		})
+
+		t.Run(tc.name+"/canceled context still runs restore with non-canceled ctx", func(t *testing.T) {
+			db, state := openStubDB()
+			defer db.Close()
+			state.prevFKValue = 1
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			state.cancelOnSubstr = "DROP TABLE"
+			state.cancelFunc = cancel
+
+			conn, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatalf("db.Conn: %v", err)
+			}
+			defer conn.Close()
+
+			_ = tc.dialect.DropAllObjects(ctx, conn, DefaultTable)
+			var sawRestore bool
+			for _, op := range state.snapshotOps() {
+				if strings.Contains(op.query, tc.restoreSub) {
+					sawRestore = true
+					if op.ctxErr != nil {
+						t.Fatalf("MIG-03 regression: restore ran with canceled context (%v)", op.ctxErr)
+					}
+				}
+			}
+			if !sawRestore {
+				t.Fatalf("expected restore query %q to run", tc.restoreSub)
+			}
+		})
 	}
 }

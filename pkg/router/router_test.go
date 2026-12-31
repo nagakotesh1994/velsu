@@ -591,4 +591,30 @@ func TestHandleTypedRejectsIncompatibleTagsAndUnsafeMCP(t *testing.T) {
 			return Empty{}, nil
 		}, WithMCPTool("dup_tool", "two"))
 	})
+
+	t.Run("MCP tool with root middleware requires Authorizer or WithAllowPublicMCP", func(t *testing.T) {
+		r := New()
+		r.Use(func(next http.Handler) http.Handler { return next })
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic when exposing MCP tool under root middleware without Authorizer or WithAllowPublicMCP")
+			}
+		}()
+		HandleTyped(r, "POST /unguarded", func(ctx context.Context, _ Empty) (Empty, error) {
+			return Empty{}, nil
+		}, WithMCPTool("unguarded", "unguarded"))
+	})
+
+	t.Run("attaching root middleware after unguarded MCP tool panics", func(t *testing.T) {
+		r := New()
+		HandleTyped(r, "POST /unguarded", func(ctx context.Context, _ Empty) (Empty, error) {
+			return Empty{}, nil
+		}, WithMCPTool("unguarded", "unguarded"))
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic when adding root middleware after unguarded MCP tool")
+			}
+		}()
+		r.Use(func(next http.Handler) http.Handler { return next })
+	})
 }

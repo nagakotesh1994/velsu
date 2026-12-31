@@ -35,6 +35,7 @@ type handlerConfig struct {
 	mcpEnabled            bool
 	mcpName               string
 	mcpDescription        string
+	allowPublicMCP        bool
 	authorizers           []Authorizer
 }
 
@@ -110,12 +111,25 @@ func WithAuthorizer(authz ...Authorizer) HandlerOption {
 //
 // For security, registering an MCP tool on a non-root route group that has raw
 // HTTP middleware panics because opaque HTTP middleware cannot execute over MCP.
-// Express shared access policies via group.Authorize(...) or WithAuthorizer(...).
+// Likewise, if root HTTP middleware is registered, the route must explicitly
+// declare either an Authorizer (via Authorize or WithAuthorizer) or
+// WithAllowPublicMCP() so REST path-based middleware cannot be silently bypassed
+// over /mcp.
 func WithMCPTool(name, description string) HandlerOption {
 	return func(cfg *handlerConfig) {
 		cfg.mcpEnabled = true
 		cfg.mcpName = name
 		cfg.mcpDescription = description
+	}
+}
+
+// WithAllowPublicMCP explicitly opts an MCP-exposed typed route into public
+// (no route/group Authorizer) execution when root HTTP middleware is registered.
+// Prefer group.Authorize(...) or WithAuthorizer(...) whenever access must be
+// restricted on both REST and MCP.
+func WithAllowPublicMCP() HandlerOption {
+	return func(cfg *handlerConfig) {
+		cfg.allowPublicMCP = true
 	}
 }
 
@@ -157,7 +171,8 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 	}
 
 	base.mu.RLock()
-	hasGroupHTTPMW := !base.isRoot && len(base.middlewares) > 0
+	hasGroupHTTPMW := !base.isRoot && hasMiddleware(base.middlewares)
+	hasRootHTTPMW := hasMiddleware(base.root.middlewares)
 	var combinedAuthz []Authorizer
 	if len(base.authorizers) > 0 || len(cfg.authorizers) > 0 {
 		combinedAuthz = make([]Authorizer, 0, len(base.authorizers)+len(cfg.authorizers))
@@ -168,6 +183,9 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 
 	if cfg.mcpEnabled && hasGroupHTTPMW {
 		panic("router: cannot expose MCP tool on route " + pattern + " inside a group with raw HTTP middleware; use group.Authorize(...) or WithAuthorizer(...) so REST and MCP enforce identical policy")
+	}
+	if cfg.mcpEnabled && hasRootHTTPMW && len(combinedAuthz) == 0 && !cfg.allowPublicMCP {
+		panic("router: cannot expose MCP tool on route " + pattern + " while root HTTP middleware is registered without an Authorizer or explicit WithAllowPublicMCP(); raw HTTP middleware does not run on /mcp")
 	}
 
 	successStatus := http.StatusOK
@@ -189,6 +207,8 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 		MCPTool:            cfg.mcpEnabled,
 		MCPToolName:        cfg.mcpName,
 		MCPToolDescription: cfg.mcpDescription,
+		HasAuthorizer:      len(combinedAuthz) > 0,
+		AllowPublicMCP:     cfg.allowPublicMCP,
 	}
 
 	if cfg.mcpEnabled {

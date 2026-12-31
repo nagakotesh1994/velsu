@@ -336,69 +336,9 @@ func (r *Runner) Up(ctx context.Context, opts UpOptions) ([]Action, error) {
 	var actions []Action
 
 	err := r.withLockedConn(ctx, func(conn *sql.Conn) error {
-		if !opts.DryRun {
-			if err := r.ensureTable(ctx, conn); err != nil {
-				return err
-			}
-		}
-
-		applied, err := r.fetchAppliedOrEmpty(ctx, conn, opts.DryRun)
-		if err != nil {
-			return err
-		}
-
-		appliedByVer := make(map[string]AppliedRecord, len(applied))
-		maxBatch := 0
-		for _, rec := range applied {
-			appliedByVer[rec.Version] = rec
-			if rec.Batch > maxBatch {
-				maxBatch = rec.Batch
-			}
-		}
-
-		if err := r.checkChecksums(appliedByVer); err != nil {
-			return err
-		}
-
-		nextBatch := maxBatch + 1
-		for _, m := range r.migrations {
-			if _, ok := appliedByVer[m.Version]; ok {
-				continue
-			}
-
-			action := Action{
-				Version:   m.Version,
-				Name:      m.Name,
-				Batch:     nextBatch,
-				Direction: "up",
-				DryRun:    opts.DryRun,
-			}
-
-			if opts.DryRun {
-				actions = append(actions, action)
-				continue
-			}
-
-			if !r.dialect.SupportsTransactionalDDL() && !m.NoTransaction {
-				r.logger.WarnContext(ctx, "dialect implicitly commits DDL; partial failures may require manual recovery",
-					slog.String("dialect", r.dialect.Name()),
-					slog.String("version", m.Version),
-					slog.String("name", m.Name),
-				)
-			}
-			if m.NoTransaction {
-				r.logger.WarnContext(ctx, "running migration outside transaction (NoTransaction); ensure statements are idempotent",
-					slog.String("version", m.Version),
-					slog.String("name", m.Name),
-				)
-			}
-
-			if err := r.execUp(ctx, conn, m, nextBatch); err != nil {
-				return err
-			}
-			actions = append(actions, action)
-		}
-		return nil
+		var upErr error
+		actions, upErr = r.upLocked(ctx, conn, opts)
+		return upErr
 	})
 	if err != nil {
 		return actions, err
@@ -408,6 +348,75 @@ func (r *Runner) Up(ctx context.Context, opts UpOptions) ([]Action, error) {
 		if err := r.seed(ctx, r.db); err != nil {
 			return actions, fmt.Errorf("migrate: seed failed: %w", err)
 		}
+	}
+	return actions, nil
+}
+
+// upLocked executes pending migrations on conn while the caller holds the
+// migration exclusivity lock on that same connection.
+func (r *Runner) upLocked(ctx context.Context, conn *sql.Conn, opts UpOptions) ([]Action, error) {
+	var actions []Action
+	if !opts.DryRun {
+		if err := r.ensureTable(ctx, conn); err != nil {
+			return nil, err
+		}
+	}
+
+	applied, err := r.fetchAppliedOrEmpty(ctx, conn, opts.DryRun)
+	if err != nil {
+		return nil, err
+	}
+
+	appliedByVer := make(map[string]AppliedRecord, len(applied))
+	maxBatch := 0
+	for _, rec := range applied {
+		appliedByVer[rec.Version] = rec
+		if rec.Batch > maxBatch {
+			maxBatch = rec.Batch
+		}
+	}
+
+	if err := r.checkChecksums(appliedByVer); err != nil {
+		return nil, err
+	}
+
+	nextBatch := maxBatch + 1
+	for _, m := range r.migrations {
+		if _, ok := appliedByVer[m.Version]; ok {
+			continue
+		}
+
+		action := Action{
+			Version:   m.Version,
+			Name:      m.Name,
+			Batch:     nextBatch,
+			Direction: "up",
+			DryRun:    opts.DryRun,
+		}
+
+		if opts.DryRun {
+			actions = append(actions, action)
+			continue
+		}
+
+		if !r.dialect.SupportsTransactionalDDL() && !m.NoTransaction {
+			r.logger.WarnContext(ctx, "dialect implicitly commits DDL; partial failures may require manual recovery",
+				slog.String("dialect", r.dialect.Name()),
+				slog.String("version", m.Version),
+				slog.String("name", m.Name),
+			)
+		}
+		if m.NoTransaction {
+			r.logger.WarnContext(ctx, "running migration outside transaction (NoTransaction); ensure statements are idempotent",
+				slog.String("version", m.Version),
+				slog.String("name", m.Name),
+			)
+		}
+
+		if err := r.execUp(ctx, conn, m, nextBatch); err != nil {
+			return actions, err
+		}
+		actions = append(actions, action)
 	}
 	return actions, nil
 }
@@ -673,21 +682,43 @@ func (r *Runner) execDown(ctx context.Context, conn *sql.Conn, m Migration) erro
 }
 
 // Fresh drops all user tables and views using the configured dialect and re-runs
-// Up from scratch. When Env == "production", both Force and AllowDestructive must
+// Up from scratch (plus optional Seed) while holding a single migration lock
+// continuously across drop, tracking-table recreation, pending Up execution,
+// and seeding. When Env == "production", both Force and AllowDestructive must
 // be true or Fresh refuses to execute.
+//
+// Note: Because SeedFunc receives *sql.DB while Fresh holds a dedicated *sql.Conn
+// under lock, pools configured with SetMaxOpenConns(1) cannot run Seed inside
+// Fresh without deadlocking and are rejected with an explicit error.
 func (r *Runner) Fresh(ctx context.Context, opts FreshOptions) ([]Action, error) {
 	if r.env == "production" && (!opts.Force || !opts.AllowDestructive) {
 		return nil, errors.New("migrate: refusing to run Fresh in production without both Force and AllowDestructive flags")
 	}
-
-	err := r.withLockedConn(ctx, func(conn *sql.Conn) error {
-		return r.dialect.DropAllObjects(ctx, conn, r.table)
-	})
-	if err != nil {
-		return nil, err
+	if opts.Seed && r.seed != nil && r.db.Stats().MaxOpenConnections == 1 {
+		return nil, errors.New("migrate: cannot run Fresh with Seed on a pool limited to MaxOpenConns(1); configure MaxOpenConns >= 2 so seed can execute while the migration lock is held")
 	}
 
-	return r.Up(ctx, UpOptions{Seed: opts.Seed})
+	var actions []Action
+	err := r.withLockedConn(ctx, func(conn *sql.Conn) error {
+		if err := r.dialect.DropAllObjects(ctx, conn, r.table); err != nil {
+			return err
+		}
+		var upErr error
+		actions, upErr = r.upLocked(ctx, conn, UpOptions{DryRun: false})
+		if upErr != nil {
+			return upErr
+		}
+		if opts.Seed && r.seed != nil {
+			if err := r.seed(ctx, r.db); err != nil {
+				return fmt.Errorf("migrate: seed failed: %w", err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return actions, err
+	}
+	return actions, nil
 }
 
 func runMigrationCode(ctx context.Context, exec Execer, m Migration, up bool) error {

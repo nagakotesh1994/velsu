@@ -106,6 +106,8 @@ func main() {
 		velsu.WithTags("items"),
 		velsu.WithOperationID("createItem"),
 		velsu.WithMCPTool("create_item", "Validate and create a new item"),
+		// Demo endpoint intentionally opts into public MCP access alongside root HTTP middleware.
+		velsu.WithAllowPublicMCP(),
 	)
 
 	api.Get("/items/{id}", func(w http.ResponseWriter, r *http.Request) {

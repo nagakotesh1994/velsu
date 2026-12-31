@@ -46,6 +46,7 @@ func TestMCPProtocolAndToolReuse(t *testing.T) {
 		router.WithStatus(http.StatusCreated),
 		router.WithSummary("Create an item"),
 		router.WithMCPTool("create_item", "Validate and create a new item"),
+		router.WithAllowPublicMCP(),
 	)
 
 	// Opted-out route must NOT appear in tools/list.
@@ -470,6 +471,7 @@ func TestMCP2025BatchArrays(t *testing.T) {
 }
 
 func TestMCPCancellation(t *testing.T) {
+	type principalKey struct{}
 	r := router.New()
 	started := make(chan struct{})
 	canceled := make(chan struct{})
@@ -481,7 +483,17 @@ func TestMCPCancellation(t *testing.T) {
 		return nil, ctx.Err()
 	}, router.WithMCPTool("slow_tool", "Waits until canceled"))
 
-	Register(r, Config{Name: "cancel-test", Version: "1.0.0"})
+	Register(r, Config{
+		Name:    "cancel-test",
+		Version: "1.0.0",
+		Authenticator: func(req *http.Request) (context.Context, error) {
+			return context.WithValue(req.Context(), principalKey{}, "verified-user-1"), nil
+		},
+		CancelScope: func(ctx context.Context) string {
+			p, _ := ctx.Value(principalKey{}).(string)
+			return p
+		},
+	})
 
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
@@ -511,6 +523,7 @@ func TestMCPCancellation(t *testing.T) {
 }
 
 func TestMCPCancellationIsolatedAcrossCallers(t *testing.T) {
+	type principalKey struct{}
 	r := router.New()
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -527,7 +540,24 @@ func TestMCPCancellationIsolatedAcrossCallers(t *testing.T) {
 		}
 	}, router.WithMCPTool("job_tool", "Caller-isolated job"))
 
-	Register(r, Config{Name: "iso-cancel", Version: "1.0.0"})
+	Register(r, Config{
+		Name:    "iso-cancel",
+		Version: "1.0.0",
+		Authenticator: func(req *http.Request) (context.Context, error) {
+			switch req.Header.Get("Authorization") {
+			case "Bearer user-A":
+				return context.WithValue(req.Context(), principalKey{}, "user-A"), nil
+			case "Bearer user-B":
+				return context.WithValue(req.Context(), principalKey{}, "user-B"), nil
+			default:
+				return nil, errors.New("unauthorized")
+			}
+		},
+		CancelScope: func(ctx context.Context) string {
+			p, _ := ctx.Value(principalKey{}).(string)
+			return p
+		},
+	})
 
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
@@ -629,4 +659,344 @@ func TestMCP20260728StatelessRevision(t *testing.T) {
 			t.Fatalf("expected resultType=tool_result, got %s", rec.Body.String())
 		}
 	})
+}
+
+func TestRESTAndMCPSharedAuthorization(t *testing.T) {
+	// SEC-01 regression: path-based root middleware protecting /orders must NOT
+	// be silently bypassed when the route is exposed over /mcp.
+	type orderReq struct {
+		Item string `json:"item" validate:"required"`
+	}
+	type orderRes struct {
+		OrderID string `json:"order_id"`
+	}
+	type roleKey struct{}
+
+	pathAuthMW := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if strings.HasPrefix(req.URL.Path, "/orders") && req.Header.Get("X-Role") != "buyer" {
+				_ = response.Error(w, http.StatusForbidden, "FORBIDDEN", "buyer role required")
+				return
+			}
+			next.ServeHTTP(w, req)
+		})
+	}
+
+	t.Run("root middleware before MCP route without Authorizer or AllowPublicMCP fails closed", func(t *testing.T) {
+		r := router.New()
+		r.Use(pathAuthMW)
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic when exposing MCP tool under root middleware without Authorizer or WithAllowPublicMCP")
+			}
+		}()
+		router.HandleTyped(r, "POST /orders", func(ctx context.Context, req orderReq) (orderRes, error) {
+			return orderRes{OrderID: "ord-1"}, nil
+		}, router.WithMCPTool("create_order", "Create an order"))
+	})
+
+	t.Run("root middleware attached after MCP route without Authorizer or AllowPublicMCP fails closed", func(t *testing.T) {
+		r := router.New()
+		router.HandleTyped(r, "POST /orders", func(ctx context.Context, req orderReq) (orderRes, error) {
+			return orderRes{OrderID: "ord-1"}, nil
+		}, router.WithMCPTool("create_order", "Create an order"))
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic when attaching root middleware after unprotected MCP tool registration")
+			}
+		}()
+		r.Use(pathAuthMW)
+	})
+
+	t.Run("shared Authorizer denies both REST and MCP then allows authorized principal, explicit public works", func(t *testing.T) {
+		var calls int
+		r := router.New()
+		r.Use(pathAuthMW)
+		// Attach verified role from header into context for both REST and MCP.
+		r.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				ctx := context.WithValue(req.Context(), roleKey{}, req.Header.Get("X-Role"))
+				next.ServeHTTP(w, req.WithContext(ctx))
+			})
+		})
+
+		Register(r, Config{Name: "sec01-test", Version: "1.0.0"})
+
+		orders := r.Group("/orders")
+		orders.Authorize(func(ctx context.Context) error {
+			role, _ := ctx.Value(roleKey{}).(string)
+			if role != "buyer" {
+				return response.NewProblemError(http.StatusForbidden, "FORBIDDEN", "buyer role required")
+			}
+			return nil
+		})
+		router.HandleTyped(orders, "POST /", func(ctx context.Context, req orderReq) (orderRes, error) {
+			calls++
+			return orderRes{OrderID: "ord-1"}, nil
+		}, router.WithMCPTool("create_order", "Create an order"))
+
+		router.HandleTyped(r, "GET /public-info", func(ctx context.Context, _ router.Empty) (map[string]string, error) {
+			return map[string]string{"status": "public"}, nil
+		}, router.WithMCPTool("public_info", "Public info"), router.WithAllowPublicMCP())
+
+		// Denied on both REST and MCP — handler must never run.
+		restDeny := httptest.NewRecorder()
+		r.ServeHTTP(restDeny, httptest.NewRequest(http.MethodPost, "/orders/", strings.NewReader(`{"item":"book"}`)))
+		if restDeny.Code != http.StatusForbidden {
+			t.Fatalf("REST deny got status %d, want 403", restDeny.Code)
+		}
+
+		mcpDeny := httptest.NewRecorder()
+		r.ServeHTTP(mcpDeny, httptest.NewRequest(http.MethodPost, DefaultPath, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_order","arguments":{"item":"book"}}}`)))
+		if mcpDeny.Code != http.StatusOK || !strings.Contains(mcpDeny.Body.String(), `"isError":true`) || !strings.Contains(mcpDeny.Body.String(), "FORBIDDEN") {
+			t.Fatalf("MCP deny unexpected response: status=%d body=%s", mcpDeny.Code, mcpDeny.Body.String())
+		}
+		if calls != 0 {
+			t.Fatalf("denied requests must never invoke handler, got calls=%d", calls)
+		}
+
+		// Authorized principal succeeds on both REST and MCP.
+		restOKReq := httptest.NewRequest(http.MethodPost, "/orders/", strings.NewReader(`{"item":"book"}`))
+		restOKReq.Header.Set("X-Role", "buyer")
+		restOK := httptest.NewRecorder()
+		r.ServeHTTP(restOK, restOKReq)
+		if restOK.Code != http.StatusOK {
+			t.Fatalf("REST authorized got status %d, want 200 (body=%s)", restOK.Code, restOK.Body.String())
+		}
+
+		mcpOKReq := httptest.NewRequest(http.MethodPost, DefaultPath, strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_order","arguments":{"item":"book"}}}`))
+		mcpOKReq.Header.Set("X-Role", "buyer")
+		mcpOK := httptest.NewRecorder()
+		r.ServeHTTP(mcpOK, mcpOKReq)
+		if !strings.Contains(mcpOK.Body.String(), `"isError":false`) || calls != 2 {
+			t.Fatalf("MCP authorized unexpected response: calls=%d body=%s", calls, mcpOK.Body.String())
+		}
+
+		// Explicit public tool succeeds without role.
+		pubRec := httptest.NewRecorder()
+		r.ServeHTTP(pubRec, httptest.NewRequest(http.MethodPost, DefaultPath, strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"public_info"}}`)))
+		if !strings.Contains(pubRec.Body.String(), `"isError":false`) || !strings.Contains(pubRec.Body.String(), "public") {
+			t.Fatalf("public tool unexpected response: %s", pubRec.Body.String())
+		}
+	})
+}
+
+func TestAnonymousCancellationIsolated(t *testing.T) {
+	// SEC-02 regression: two anonymous callers (no CancelScope / unauthenticated)
+	// must NOT be able to cancel each other's in-flight requests via notifications/cancelled.
+	r := router.New()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	canceled := make(chan struct{}, 1)
+
+	router.HandleTyped(r, "POST /anon-job", func(ctx context.Context, _ router.Empty) (map[string]string, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			canceled <- struct{}{}
+			return nil, ctx.Err()
+		case <-release:
+			return map[string]string{"done": "yes"}, nil
+		}
+	}, router.WithMCPTool("anon_job", "Anonymous job"))
+
+	Register(r, Config{Name: "sec02-anon", Version: "1.0.0"})
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, DefaultPath, strings.NewReader(`{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"anon_job"}}`))
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		done <- rec
+	}()
+
+	<-started
+
+	// Second anonymous caller (even forging arbitrary Authorization / Mcp-Session-Id headers)
+	// sends notifications/cancelled for id 42.
+	cancelReq := httptest.NewRequest(http.MethodPost, DefaultPath, strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":42}}`))
+	cancelRec := httptest.NewRecorder()
+	r.ServeHTTP(cancelRec, cancelReq)
+
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	rec := <-done
+
+	select {
+	case <-canceled:
+		t.Fatalf("SEC-02 bypass: anonymous caller canceled another anonymous caller's request (body=%s)", rec.Body.String())
+	default:
+	}
+	if !strings.Contains(rec.Body.String(), `"isError":false`) {
+		t.Fatalf("expected anonymous request to succeed, got %s", rec.Body.String())
+	}
+}
+
+func TestAuthenticatedCallerCancellationIsolated(t *testing.T) {
+	// SEC-02 regression: unverified raw Authorization header must NOT be hashed
+	// as cancel scope when no CancelScope is wired to verified authentication.
+	type principalKey struct{}
+	r := router.New()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	canceled := make(chan struct{}, 1)
+
+	router.HandleTyped(r, "POST /auth-job", func(ctx context.Context, _ router.Empty) (map[string]string, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			canceled <- struct{}{}
+			return nil, ctx.Err()
+		case <-release:
+			return map[string]string{"done": "yes"}, nil
+		}
+	}, router.WithMCPTool("auth_job", "Auth job"))
+
+	Register(r, Config{
+		Name:    "sec02-auth",
+		Version: "1.0.0",
+		Authenticator: func(req *http.Request) (context.Context, error) {
+			switch req.Header.Get("X-Test-User") {
+			case "alice":
+				return context.WithValue(req.Context(), principalKey{}, "alice"), nil
+			case "bob":
+				return context.WithValue(req.Context(), principalKey{}, "bob"), nil
+			default:
+				return nil, response.NewProblemError(http.StatusUnauthorized, "UNAUTHORIZED", "bad user")
+			}
+		},
+		CancelScope: func(ctx context.Context) string {
+			p, _ := ctx.Value(principalKey{}).(string)
+			return p
+		},
+	})
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, DefaultPath, strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"auth_job"}}`))
+		req.Header.Set("X-Test-User", "alice")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		done <- rec
+	}()
+
+	<-started
+
+	// Bob tries to cancel Alice's request with the exact same ID (7).
+	bobCancel := httptest.NewRequest(http.MethodPost, DefaultPath, strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}`))
+	bobCancel.Header.Set("X-Test-User", "bob")
+	r.ServeHTTP(httptest.NewRecorder(), bobCancel)
+
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	rec := <-done
+
+	select {
+	case <-canceled:
+		t.Fatalf("SEC-02 bypass: Bob canceled Alice's request (body=%s)", rec.Body.String())
+	default:
+	}
+	if !strings.Contains(rec.Body.String(), `"isError":false`) {
+		t.Fatalf("expected Alice's request to succeed, got %s", rec.Body.String())
+	}
+}
+
+func TestDuplicateActiveMCPID(t *testing.T) {
+	// SEC-02 regression: duplicate active IDs within the same scope must be
+	// rejected instead of silently overwriting, and old cleanup must never
+	// delete a newer active entry sharing the same ID.
+	type principalKey struct{}
+	r := router.New()
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	router.HandleTyped(r, "POST /dup-job", func(ctx context.Context, _ router.Empty) (map[string]string, error) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return map[string]string{"done": "yes"}, nil
+		}
+	}, router.WithMCPTool("dup_job", "Dup job"))
+
+	Register(r, Config{
+		Name:    "sec02-dup",
+		Version: "1.0.0",
+		Authenticator: func(req *http.Request) (context.Context, error) {
+			return context.WithValue(req.Context(), principalKey{}, "alice"), nil
+		},
+		CancelScope: func(ctx context.Context) string {
+			p, _ := ctx.Value(principalKey{}).(string)
+			return p
+		},
+	})
+
+	done1 := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, DefaultPath, strings.NewReader(`{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"dup_job"}}`))
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		done1 <- rec
+	}()
+
+	<-started
+
+	// Second concurrent request with the SAME verified scope and request ID 99 must fail cleanly.
+	dupDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		dupRec := httptest.NewRecorder()
+		r.ServeHTTP(dupRec, httptest.NewRequest(http.MethodPost, DefaultPath, strings.NewReader(`{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"dup_job"}}`)))
+		dupDone <- dupRec
+	}()
+
+	var dupRec *httptest.ResponseRecorder
+	select {
+	case dupRec = <-dupDone:
+	case <-time.After(200 * time.Millisecond):
+		close(release)
+		<-done1
+		<-dupDone
+		t.Fatal("SEC-02 bypass: duplicate active ID was not rejected and entered handler")
+	}
+	if !strings.Contains(dupRec.Body.String(), `"error"`) || !strings.Contains(dupRec.Body.String(), "-32600") {
+		close(release)
+		<-done1
+		t.Fatalf("expected duplicate active ID to be rejected with -32600, got %s", dupRec.Body.String())
+	}
+
+	close(release)
+	rec1 := <-done1
+	if !strings.Contains(rec1.Body.String(), `"isError":false`) {
+		t.Fatalf("expected first request to succeed cleanly, got %s", rec1.Body.String())
+	}
+
+	// Direct registry check: stale cleanup from an earlier generation must never
+	// delete a newer active entry reusing the same (scope, id) after expiry.
+	reg := newCancellationRegistry()
+	now := time.Now()
+	reg.now = func() time.Time { return now }
+	reg.ttl = 10 * time.Millisecond
+
+	_, cleanupOld, err := reg.track(context.Background(), "alice", json.RawMessage(`99`))
+	if err != nil {
+		t.Fatalf("track old: %v", err)
+	}
+	now = now.Add(20 * time.Millisecond)
+	_, cleanupNew, err := reg.track(context.Background(), "alice", json.RawMessage(`99`))
+	if err != nil {
+		t.Fatalf("track new after expiry: %v", err)
+	}
+	cleanupOld()
+	if reg.len() != 1 {
+		t.Fatalf("old generation cleanup deleted newer active entry; len=%d", reg.len())
+	}
+	cleanupNew()
+	if reg.len() != 0 {
+		t.Fatalf("expected registry empty after new cleanup; len=%d", reg.len())
+	}
 }

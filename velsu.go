@@ -53,6 +53,7 @@ var (
 	WithOperationID           = router.WithOperationID
 	WithAuthorizer            = router.WithAuthorizer
 	WithMCPTool               = router.WithMCPTool
+	WithAllowPublicMCP        = router.WithAllowPublicMCP
 )
 
 // ServerConfig controls HTTP server timeouts and graceful shutdown behavior.

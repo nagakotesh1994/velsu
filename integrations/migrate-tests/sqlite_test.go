@@ -3,10 +3,14 @@ package migratetests
 import (
 	"context"
 	"database/sql"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/nagakotesh1994/velsu/pkg/migrate"
 	_ "modernc.org/sqlite"
@@ -345,5 +349,111 @@ func TestSQLiteCanceledContextAndRowsErr(t *testing.T) {
 	}
 	if tableExists(t, db, "never_created") {
 		t.Fatal("migration must not run under canceled context")
+	}
+}
+
+func TestHelperSQLiteLockSubprocess(t *testing.T) {
+	if os.Getenv("VELSU_SQLITE_LOCK_HELPER") != "1" {
+		return
+	}
+	dbPath := os.Getenv("VELSU_SQLITE_LOCK_DB")
+	if dbPath == "" {
+		t.Fatal("missing VELSU_SQLITE_LOCK_DB")
+	}
+	db := openFileSQLite(t, dbPath)
+	defer db.Close()
+
+	runner, err := migrate.New(db, migrate.SQLiteDialect{})
+	if err != nil {
+		t.Fatalf("migrate.New: %v", err)
+	}
+	if err := runner.Register(migrate.Migration{
+		Version: "20261231090000",
+		Name:    "create_lock_check",
+		UpFunc: func(ctx context.Context, exec migrate.Execer) error {
+			if _, err := exec.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS lock_check_log (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT NOT NULL)`); err != nil {
+				return err
+			}
+			time.Sleep(80 * time.Millisecond)
+			_, err := exec.ExecContext(ctx, `INSERT INTO lock_check_log (note) VALUES ('applied')`)
+			return err
+		},
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := runner.Up(ctx, migrate.UpOptions{}); err != nil {
+		t.Fatalf("subprocess Up failed: %v", err)
+	}
+}
+
+func TestMigrationLockAcrossProcesses(t *testing.T) {
+	// MIG-01 regression: two independent OS processes running migrations against
+	// the same SQLite file must serialize via a cross-process lock so each
+	// migration applies exactly once with zero duplicate/busy errors.
+	dbPath := filepath.Join(t.TempDir(), "cross_proc.db")
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	outs := make([][]byte, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cmd := exec.Command(os.Args[0], "-test.run=^TestHelperSQLiteLockSubprocess$")
+			cmd.Env = append(os.Environ(),
+				"VELSU_SQLITE_LOCK_HELPER=1",
+				"VELSU_SQLITE_LOCK_DB="+dbPath,
+			)
+			outs[idx], errs[idx] = cmd.CombinedOutput()
+		}(i)
+	}
+	wg.Wait()
+
+	for i := 0; i < 2; i++ {
+		if errs[i] != nil {
+			t.Fatalf("subprocess %d failed: %v\noutput:\n%s", i, errs[i], string(outs[i]))
+		}
+	}
+
+	db := openFileSQLite(t, dbPath)
+	defer db.Close()
+	var logCount, migCount int
+	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM lock_check_log`).Scan(&logCount); err != nil {
+		t.Fatalf("count lock_check_log: %v", err)
+	}
+	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM velsu_migrations`).Scan(&migCount); err != nil {
+		t.Fatalf("count velsu_migrations: %v", err)
+	}
+	if logCount != 1 || migCount != 1 {
+		t.Fatalf("expected exactly 1 applied row and 1 log row, got mig=%d log=%d", migCount, logCount)
+	}
+
+	// Verify canceled/timed-out context fails cleanly when lock is held.
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer conn.Close()
+	release, err := migrate.SQLiteDialect{}.AcquireLock(context.Background(), conn, migrate.DefaultTable)
+	if err != nil {
+		t.Fatalf("AcquireLock: %v", err)
+	}
+	db2 := openFileSQLite(t, dbPath)
+	defer db2.Close()
+	r2, err := migrate.New(db2, migrate.SQLiteDialect{})
+	if err != nil {
+		t.Fatalf("New r2: %v", err)
+	}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if _, err := r2.Up(shortCtx, migrate.UpOptions{}); err == nil {
+		_ = release(context.Background())
+		t.Fatal("MIG-01 regression: second runner acquired SQLite lock while already held")
+	}
+	if err := release(context.Background()); err != nil {
+		t.Fatalf("release lock: %v", err)
 	}
 }
