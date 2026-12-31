@@ -3,7 +3,6 @@ import type {SidebarsConfig} from '@docusaurus/plugin-content-docs';
 const sidebars: SidebarsConfig = {
   docsSidebar: [
     'intro',
-    'upgrade-notes',
     {
       type: 'category',
       label: 'Getting Started',
@@ -33,7 +32,7 @@ const sidebars: SidebarsConfig = {
     {
       type: 'category',
       label: 'Tutorials',
-      collapsed: false,
+      collapsed: true,
       items: [
         'tutorials/first-json-api',
         'tutorials/routing-middleware-errors',
@@ -47,7 +46,7 @@ const sidebars: SidebarsConfig = {
     {
       type: 'category',
       label: 'Project',
-      items: ['roadmap', 'contributing'],
+      items: ['upgrade-notes', 'roadmap', 'contributing'],
     },
   ],
 };

@@ -27,13 +27,16 @@ go get github.com/nagakotesh1994/velsu
   <TabItem value="ps" label="Windows (PowerShell)">
 
 ```powershell
-New-Item -ItemType Directory -Path my-velsu-api | Set-Location
+mkdir my-velsu-api
+cd my-velsu-api
 go mod init example.com/my-velsu-api
 go get github.com/nagakotesh1994/velsu
 ```
 
   </TabItem>
 </Tabs>
+
+Continue to [write your first handler](/docs/getting-started/quickstart#2-add-the-handler).
 
 ## Verify Zero External Dependencies
 

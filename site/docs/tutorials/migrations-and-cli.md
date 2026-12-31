@@ -10,12 +10,20 @@ Timestamped SQL migrations created with `cmd/velsu` and executed inside your com
 ## Prerequisites
 
 - Go `1.26+`.
-- In your own **app repo** (not Velsu core): `github.com/jackc/pgx/v5/stdlib` (PostgreSQL) or `modernc.org/sqlite` (pure-Go SQLite).
+- An empty folder for a local SQLite demo. Run these commands inside it.
+
+```bash
+go mod init example.com/items
+go get github.com/nagakotesh1994/velsu
+go get modernc.org/sqlite@v1.64.0
+```
+
+The driver belongs in your application module. This example creates a local `app.db` file.
 
 ## Step 1: Generate a Migration File
 
 ```bash
-go run ./cmd/velsu make:migration --dir=migrations create_items_table
+go run github.com/nagakotesh1994/velsu/cmd/velsu make:migration --dir=migrations create_items_table
 ```
 
 This creates `migrations/<YYYYMMDDHHMMSS>_create_items_table.sql`. Edit it:
@@ -45,7 +53,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	_ "modernc.org/sqlite" // or _ "github.com/jackc/pgx/v5/stdlib"
+	_ "modernc.org/sqlite"
 	"github.com/nagakotesh1994/velsu/pkg/migrate"
 )
 
@@ -79,12 +87,11 @@ func main() {
 ## Run & Test Commands
 
 ```bash
-go build -o app .
-./app migrate:status
-./app migrate --dry-run
-./app migrate
-./app migrate:status
-./app migrate:rollback --step=1
+go run . migrate:status
+go run . migrate --dry-run
+go run . migrate
+go run . migrate:status
+go run . migrate:rollback --step=1
 ```
 
 ## Expected Output

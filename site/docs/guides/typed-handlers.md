@@ -1,15 +1,36 @@
 ---
 id: typed-handlers
-title: Typed Generic Handlers
+title: Typed handlers
 ---
 
 `velsu.Handle[Req, Res]` registers a strongly typed JSON handler on either `*velsu.App` or any route group (`*router.Router`).
 
-## Basic Signature
+## Catch misspelled fields
+
+In the [quickstart](/docs/getting-started/quickstart), replace the existing registration with this one. Keep the same `greet` function.
+
+```go title="main.go"
+velsu.Handle(app, "POST /greet", greet,
+    velsu.WithDisallowUnknownFields(),
+    velsu.WithSummary("Greet a visitor"),
+)
+```
+
+Restart the server and send this body to `POST /greet`.
+
+```json
+{"name": "Mira", "langauge": "en"}
+```
+
+By default Velsu ignores the extra key. With strict decoding, it triggers **400 INVALID_JSON**. Remove it and the request succeeds. A short name still produces **422 VALIDATION_ERROR**.
+
+## Return 201 for a new item
+
+Use the types and route group from the [items tutorial](/docs/tutorials/first-json-api). This simplified handler returns a fixed ID. The tutorial shows how to store the item.
 
 ```go
-velsu.Handle(api, "POST /items", func(ctx context.Context, req CreateItemReq) (ItemRes, error) {
-	return ItemRes{ID: "1", Name: req.Name}, nil
+velsu.Handle(api, "POST /items", func(ctx context.Context, req CreateItemRequest) (Item, error) {
+	return Item{ID: "1", Name: req.Name}, nil
 },
 	velsu.WithStatus(http.StatusCreated),
 	velsu.WithSummary("Create an item"),

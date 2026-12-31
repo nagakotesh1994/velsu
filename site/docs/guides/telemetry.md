@@ -1,6 +1,6 @@
 ---
 id: telemetry
-title: Telemetry & Logging
+title: Metrics and health checks
 ---
 
 `pkg/telemetry` provides lightweight, zero-dependency HTTP metrics and an optional `Hook` interface so downstream apps can plug in external observability backends without bloating core `go.mod`.
@@ -42,6 +42,37 @@ app.Get("/metrics", metrics.MetricsHandler())
 `health.New(logger)` exposes zero-dependency `LiveHandler()` (`/livez`), `StartupHandler()` (`/startupz`), and `ReadyHandler()` (`/readyz`) with bounded per-check timeouts, `SetStarted(true)`, `MarkDraining()`, panic recovery, and sanitized JSON (no DSNs or internal errors leaked).
 
 Use a unique name for each check. Registering the same name twice panics. If draining starts or startup resets during a dependency check, the probe returns HTTP 503.
+
+## Watch readiness change
+
+In the [quickstart](/docs/getting-started/quickstart), add these imports to the existing import block.
+
+```go
+"time"
+
+"github.com/nagakotesh1994/velsu/pkg/health"
+```
+
+Insert the following code after `app := velsu.New()`. This example simulates a five-second startup delay.
+
+```go
+probes := health.New(nil)
+app.Get("/livez", probes.LiveHandler())
+app.Get("/readyz", probes.ReadyHandler())
+time.AfterFunc(5*time.Second, func() {
+    probes.SetStarted(true)
+})
+```
+
+Restart the server. Open [the live probe](http://127.0.0.1:8080/livez) and [the ready probe](http://127.0.0.1:8080/readyz). Liveness returns 200 immediately. Readiness starts at 503 and switches to 200 after five seconds.
+
+In production, call `SetStarted(true)` when initialization succeeds. Keep probes private. If you have a `*sql.DB` pool, add a required dependency check before startup.
+
+```go
+probes.Register("primary-db", true, time.Second, db.PingContext)
+```
+
+A failed database check affects readiness without failing liveness. Call `probes.MarkDraining()` before shutdown to tell your load balancer to stop sending traffic.
 
 ## Custom Tracing / Metrics Hooks
 

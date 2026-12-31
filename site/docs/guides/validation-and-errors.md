@@ -1,9 +1,30 @@
 ---
 id: validation-and-errors
-title: Validation & RFC 9457 Errors
+title: Validation and errors
 ---
 
-Velsu pairs a zero-dependency struct-tag validator (`pkg/validate`) with **RFC 9457 Problem Details** (`application/problem+json`, superseding RFC 7807) in `pkg/response`.
+Put rules on the Go fields that receive JSON. Velsu checks them before calling your handler and returns HTTP 422 when a rule fails.
+
+## Validate an item
+
+Use this type as the request argument of a [typed handler](/docs/guides/typed-handlers).
+
+```go
+type CreateItemRequest struct {
+    Name     string `json:"name" validate:"required,min=2"`
+    Category string `json:"category" validate:"oneof=tool weapon relic"`
+}
+```
+
+```json title="Accepted input"
+{"name": "Hammer", "category": "tool"}
+```
+
+```json title="Two validation errors"
+{"name": "H", "category": "hardware"}
+```
+
+The second request fails both `min` and `oneof`. A form can use each [error field](#rfc-9457-problem-details-responses) to show the message beside the corresponding input.
 
 ## Supported `validate` Rules
 

@@ -1,141 +1,122 @@
 ---
 id: quickstart
-title: Quickstart
+title: Build your first API
+sidebar_label: Quickstart
 ---
 
-Build and run a complete Velsu server with health check, typed JSON creation, validation, OpenAPI 3.1, and graceful shutdown.
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
 
-## 1. Write `main.go`
+Create a local `POST /greet` endpoint, try two requests and inspect the OpenAPI schema generated from your Go types. You need Go 1.26 or newer.
 
-```go
+## 1. Create a project
+
+Run these commands in a terminal. If you followed [Installation](/docs/getting-started/installation), use your existing project and skip to step 2.
+
+```bash
+mkdir greetings
+cd greetings
+go mod init example.com/greetings
+go get github.com/nagakotesh1994/velsu
+```
+
+## 2. Add the handler
+
+Save this complete program as `main.go`. The highlighted lines define the input rule and connect the function to its HTTP route.
+
+```go title="main.go" {12,25}
 package main
 
 import (
-	"context"
-	"log/slog"
-	"net/http"
-	"os"
-	"os/signal"
-	"syscall"
+    "context"
+    "log"
 
-	"github.com/nagakotesh1994/velsu"
-	"github.com/nagakotesh1994/velsu/pkg/middleware"
-	"github.com/nagakotesh1994/velsu/pkg/openapi"
+    "github.com/nagakotesh1994/velsu"
+    "github.com/nagakotesh1994/velsu/pkg/openapi"
 )
 
-type HealthRes struct {
-	Status    string `json:"status"`
-	Framework string `json:"framework"`
+type Input struct {
+    Name string `json:"name" validate:"required,min=2"`
 }
 
-type CreateItemReq struct {
-	Name     string `json:"name" validate:"required,min=2,max=50"`
-	Category string `json:"category,omitempty" validate:"omitempty,oneof=tool weapon relic"`
+type Reply struct {
+    Message string `json:"message"`
 }
 
-type ItemRes struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Category string `json:"category,omitempty"`
+func greet(ctx context.Context, in Input) (Reply, error) {
+    return Reply{Message: "Hello, " + in.Name + "!"}, nil
 }
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+    app := velsu.New()
+    velsu.Handle(app, "POST /greet", greet)
+    openapi.Register(app, openapi.Config{
+        Title: "Greetings API", Version: "1.0.0",
+    })
 
-	app := velsu.New(velsu.WithLogger(logger))
-	app.Use(
-		middleware.RequestID(),
-		middleware.Logger(logger),
-		middleware.Recover(logger),
-		middleware.CORS(middleware.CORSConfig{
-			AllowedOrigins: []string{"http://localhost:3000"},
-		}),
-	)
-
-	openapi.Register(app, openapi.Config{
-		Title:       "Quickstart API",
-		Version:     "0.1.0",
-		DisableDocs: os.Getenv("DISABLE_DOCS") == "true",
-	})
-
-	velsu.Handle(app, "GET /healthz", func(ctx context.Context, _ velsu.Empty) (HealthRes, error) {
-		return HealthRes{Status: "ok", Framework: "velsu"}, nil
-	}, velsu.WithSummary("Health check"))
-
-	api := app.Group("/api/v1")
-	velsu.Handle(api, "POST /items", func(ctx context.Context, req CreateItemReq) (ItemRes, error) {
-		return ItemRes{ID: "item-1", Name: req.Name, Category: req.Category}, nil
-	},
-		velsu.WithStatus(http.StatusCreated),
-		velsu.WithSummary("Create an item"),
-		velsu.WithTags("items"),
-	)
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if err := app.Run(ctx, ":8080"); err != nil {
-		logger.Error("server exited with error", slog.Any("error", err))
-		os.Exit(1)
-	}
+    if err := app.Run(context.Background(), "127.0.0.1:8080"); err != nil {
+        log.Fatal(err)
+    }
 }
 ```
 
-## 2. Run the Server
+- **Input** maps the JSON key `name` to a Go string. The name must contain at least two characters.
+- **Handler** receives validated input. Return a `Reply` and a nil error for HTTP 200.
+- **Registration** tells Velsu which method and path call the handler. Register all routes before starting the server.
+
+## 3. Start the server
 
 ```bash
 go run .
 ```
 
-## 3. Smoke-Test the Endpoints
+Leave this terminal running. Open [the generated API docs](http://127.0.0.1:8080/docs) in a browser. You should see **Greetings API** and the `POST /greet` route.
 
-import Tabs from '@theme/Tabs';
-import TabItem from '@theme/TabItem';
+## 4. Try both requests
 
-<Tabs>
-  <TabItem value="bash" label="bash">
+Open a second terminal. The first request succeeds. The second sends a one-character name so you can see how validation works.
 
-```bash
-# Health check
-curl -i http://localhost:8080/healthz
+<Tabs groupId="shell">
+<TabItem value="bash" label="Bash">
 
-# Valid create (201 Created)
-curl -i -X POST http://localhost:8080/api/v1/items \
-  -H "Content-Type: application/json" \
-  -d '{"name":"Shakti Vel","category":"relic"}'
-
-# Validation failure (422 application/problem+json)
-curl -i -X POST http://localhost:8080/api/v1/items \
-  -H "Content-Type: application/json" \
-  -d '{"name":"x","category":"invalid"}'
-
-# OpenAPI 3.1 JSON and interactive docs
-curl -s http://localhost:8080/openapi.json | head -n 30
+```bash title="Valid name"
+curl -i http://127.0.0.1:8080/greet \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Mira"}'
 ```
 
-  </TabItem>
-  <TabItem value="ps" label="PowerShell">
-
-```powershell
-curl.exe -i http://localhost:8080/healthz
-
-curl.exe -i -X POST http://localhost:8080/api/v1/items `
-  -H "Content-Type: application/json" `
-  -d '{"name":"Shakti Vel","category":"relic"}'
-
-curl.exe -i -X POST http://localhost:8080/api/v1/items `
-  -H "Content-Type: application/json" `
-  -d '{"name":"x","category":"invalid"}'
-
-curl.exe -s http://localhost:8080/openapi.json
+```bash title="Short name"
+curl -i http://127.0.0.1:8080/greet \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"M"}'
 ```
 
-  </TabItem>
+</TabItem>
+<TabItem value="ps" label="PowerShell">
+
+```powershell title="Valid name"
+'{"name":"Mira"}' | curl.exe -i http://127.0.0.1:8080/greet -H "Content-Type: application/json" --data-binary "@-"
+```
+
+```powershell title="Short name"
+'{"name":"M"}' | curl.exe -i http://127.0.0.1:8080/greet -H "Content-Type: application/json" --data-binary "@-"
+```
+
+</TabItem>
 </Tabs>
 
-Open `http://localhost:8080/docs` in your browser to browse the offline, zero-CDN interactive docs viewer.
+```json title="200 OK"
+{"message":"Hello, Mira!"}
+```
 
-## What's Next
+For the short name, expect **HTTP 422**. Look at `errors[0].field` to find the input to fix and `errors[0].rule` to see which check failed.
 
-- Walk through [Architecture](/docs/getting-started/architecture) to understand Velsu's core vs. integration boundary.
-- Start [Tutorial 01: First JSON API](/docs/tutorials/first-json-api).
+## 5. Change a rule
+
+Change `min=2` to `min=5`, stop the first terminal with **Ctrl+C**, and run `go run .` again. The same request for Mira now returns 422. Open [the JSON schema](http://127.0.0.1:8080/openapi.json) and search for `minLength`. It now reads `5`.
+
+## Where to go next
+
+- [Build an items API](/docs/tutorials/first-json-api) with path parameters and graceful shutdown.
+- [Add health probes and metrics](/docs/guides/telemetry) before deploying.
+- [Test a handler without opening a port](/docs/tutorials/testing-and-benchmarks).
