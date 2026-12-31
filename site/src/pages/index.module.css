@@ -389,9 +389,74 @@
   margin: 0;
   border-radius: 0;
   background: #0d1117 !important;
+  color: #e6edf3 !important;
   font-size: 0.87rem;
   line-height: 1.65;
   padding: 1.25rem 1.35rem;
+}
+
+.editorBody :global(code) {
+  color: #e6edf3 !important;
+  background: transparent !important;
+}
+
+/* Override Prism light-theme inline token colors so the dark editor stays
+ * high-contrast and razor-sharp in BOTH light and dark page themes. */
+.editorBody :global(.token.plain),
+.editorBody :global(.token.variable),
+.editorBody :global(.token.property) {
+  color: #e6edf3 !important;
+}
+
+.editorBody :global(.token.comment),
+.editorBody :global(.token.prolog),
+.editorBody :global(.token.doctype),
+.editorBody :global(.token.cdata) {
+  color: #8b949e !important;
+  font-style: italic;
+}
+
+.editorBody :global(.token.keyword),
+.editorBody :global(.token.operator),
+.editorBody :global(.token.important) {
+  color: #ff7b72 !important;
+}
+
+.editorBody :global(.token.string),
+.editorBody :global(.token.char),
+.editorBody :global(.token.attr-value),
+.editorBody :global(.token.regex) {
+  color: #a5d6ff !important;
+}
+
+.editorBody :global(.token.function),
+.editorBody :global(.token.method) {
+  color: #d2a8ff !important;
+}
+
+.editorBody :global(.token.class-name),
+.editorBody :global(.token.type-name),
+.editorBody :global(.token.builtin),
+.editorBody :global(.token.tag),
+.editorBody :global(.token.attr-name) {
+  color: #ffa657 !important;
+}
+
+.editorBody :global(.token.number),
+.editorBody :global(.token.boolean),
+.editorBody :global(.token.constant),
+.editorBody :global(.token.symbol) {
+  color: #79c0ff !important;
+}
+
+.editorBody :global(.token.punctuation) {
+  color: #c9d1d9 !important;
+}
+
+.editorBody :global(button) {
+  color: #e6edf3;
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
 }
 
 .showcaseMeta {
