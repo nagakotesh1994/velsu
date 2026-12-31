@@ -93,7 +93,7 @@ const config: Config = {
   themeConfig: {
     image: 'img/velsu-icon-512.png',
     colorMode: {
-      defaultMode: 'dark',
+      defaultMode: 'light',
       disableSwitch: false,
       respectPrefersColorScheme: false,
     },
@@ -109,6 +109,16 @@ const config: Config = {
           sidebarId: 'docsSidebar',
           position: 'left',
           label: 'Docs',
+        },
+        {
+          to: '/docs/guides/mcp',
+          position: 'left',
+          label: 'MCP',
+        },
+        {
+          to: '/docs/guides/migrations-and-cli',
+          position: 'left',
+          label: 'Migrations',
         },
         {
           to: '/docs/tutorials/first-json-api',

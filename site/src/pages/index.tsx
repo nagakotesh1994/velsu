@@ -1,191 +1,502 @@
-import type {ReactNode} from 'react';
+import {useState, type ReactNode} from 'react';
 import Link from '@docusaurus/Link';
-import useBaseUrl from '@docusaurus/useBaseUrl';
 import Layout from '@theme/Layout';
 import CodeBlock from '@theme/CodeBlock';
 import styles from './index.module.css';
 
-const quickstartCode = `package main
+type CodeTab = {
+  id: string;
+  label: string;
+  file: string;
+  lang: string;
+  summary: string;
+  href: string;
+  cta: string;
+  code: string;
+};
+
+const codeTabs: CodeTab[] = [
+  {
+    id: 'api',
+    label: 'Typed API',
+    file: 'main.go',
+    lang: 'go',
+    summary: 'Strongly typed JSON handlers directly on net/http.ServeMux.',
+    href: '/docs/guides/typed-handlers',
+    cta: 'Typed handlers guide',
+    code: `package main
 
 import (
 	"context"
 	"net/http"
-	"os/signal"
-	"syscall"
 
 	"github.com/nagakotesh1994/velsu"
-	"github.com/nagakotesh1994/velsu/pkg/mcp"
-	"github.com/nagakotesh1994/velsu/pkg/openapi"
 )
 
-type CreateItemReq struct {
-	Name string \`json:"name" validate:"required,min=2,max=50"\`
+type CreateOrderReq struct {
+	SKU      string \`json:"sku" validate:"required,min=2"\`
+	Quantity int    \`json:"quantity" validate:"min=1,max=100"\`
 }
 
-type ItemRes struct {
-	ID   string \`json:"id"\`
-	Name string \`json:"name"\`
+type OrderRes struct {
+	ID  string \`json:"id"\`
+	SKU string \`json:"sku"\`
 }
 
 func main() {
 	app := velsu.New()
-	openapi.Register(app, openapi.Config{Title: "Items API", Version: "0.1.0"})
-	mcp.Register(app, mcp.Config{
-		Name:           "items-api",
-		AllowedOrigins: []string{"https://app.example.com"},
-	})
-
 	api := app.Group("/api/v1")
-	velsu.Handle(api, "POST /items", func(ctx context.Context, req CreateItemReq) (ItemRes, error) {
-		return ItemRes{ID: "item-1", Name: req.Name}, nil
-	}, velsu.WithStatus(http.StatusCreated), velsu.WithMCPTool("create_item", "Create an item"))
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	if err := app.Run(ctx, ":8080"); err != nil {
-		panic(err)
-	}
-}`;
+	velsu.Handle(api, "POST /orders",
+		func(ctx context.Context, req CreateOrderReq) (OrderRes, error) {
+			return OrderRes{ID: "ord-1", SKU: req.SKU}, nil
+		},
+		velsu.WithStatus(http.StatusCreated),
+		velsu.WithDisallowUnknownFields(),
+	)
 
-type FeatureItem = {
-  title: string;
-  description: string;
-};
+	_ = app.Run(context.Background(), ":8080")
+}`,
+  },
+  {
+    id: 'mcp',
+    label: 'MCP Tools',
+    file: 'mcp.go',
+    lang: 'go',
+    summary: 'Expose opted-in routes as dual-version MCP tools with shared auth.',
+    href: '/docs/guides/mcp',
+    cta: 'MCP server guide',
+    code: `mcp.Register(app, mcp.Config{
+	Name:           "orders-api",
+	Version:        "0.1.0",
+	AllowedOrigins: []string{"https://app.example.com"},
+	CancelScope:    verifiedPrincipalFromContext,
+	Observer:       metrics, // *telemetry.Collector
+})
 
-const features: FeatureItem[] = [
-  {
-    title: 'Zero-Dependency Core',
-    description:
-      'Root go.mod has 0 external require entries—built strictly on Go standard library net/http, log/slog, encoding/json, and database/sql.',
+orders := app.Group("/api/v1/orders")
+orders.Authorize(requireMember) // Runs identically on REST & MCP
+
+velsu.Handle(orders, "POST /", createOrder,
+	velsu.WithSummary("Create an order"),
+	velsu.WithMCPTool("create_order", "Validate and create an order"),
+)`,
   },
   {
-    title: 'Typed Generic Handlers',
-    description:
-      'velsu.Handle[Req, Res] decodes JSON with body-size caps, single-value checks, null rejection, and encode-before-header HTTP 500 handling.',
+    id: 'openapi',
+    label: 'OpenAPI 3.1',
+    file: 'openapi.go',
+    lang: 'go',
+    summary: 'One Go struct drives validation, RFC 9457 errors, and /openapi.json.',
+    href: '/docs/guides/openapi',
+    cta: 'OpenAPI 3.1 guide',
+    code: `openapi.Register(app, openapi.Config{
+	Title:       "Orders API",
+	Version:     "1.0.0",
+	Description: "Auto-generated from typed routes and validate tags.",
+	DisableDocs: os.Getenv("DISABLE_DOCS") == "true",
+})
+
+// Automatic endpoints:
+//   GET /openapi.json   → OpenAPI 3.1.0 schema (freezes router)
+//   GET /docs           → Offline zero-CDN interactive API viewer
+//
+// Automatic runtime guarantees:
+//   • Top-level JSON null & trailing data rejected (400)
+//   • Validation errors return RFC 9457 Problem Details (422)
+//   • Required pointers emit non-nullable schemas`,
   },
   {
-    title: 'Validation & RFC 9457 Errors',
-    description:
-      'Recursive validation over structs, pointers, slices, and maps with exact int64/uint64 bounds and structured 422 Problem Details.',
-  },
-  {
-    title: 'Auto OpenAPI 3.1 & /docs',
-    description:
-      'Reflects over frozen route metadata and Go structs to serve GET /openapi.json and a toggleable offline-friendly GET /docs viewer.',
-  },
-  {
-    title: 'Hardened Dual-Version MCP',
-    description:
-      'Exposes opted-in routes over POST /mcp (2025-03-26 batches + stateless 2026-07-28) with Origin validation, unified Authorizers, and caller-scoped cancellation.',
-  },
-  {
-    title: 'SSE, Telemetry & Migrations',
-    description:
-      'Deadline-safe Server-Sent Events, method-bounded Prometheus metrics, and zero-dep SQL/Go migrations (pkg/migrate) with advisory locks and checksums.',
+    id: 'migrate',
+    label: 'Migrations',
+    file: 'migrations.go',
+    lang: 'go',
+    summary: 'Zero-dep SQL/Go migrations for Postgres, MySQL, and SQLite.',
+    href: '/docs/guides/migrations-and-cli',
+    cta: 'Migrations & CLI guide',
+    code: `//go:embed database/migrations/*.sql
+var migrationsFS embed.FS
+
+code := migrate.RunCLI(ctx, os.Args[1:], migrate.CLIConfig{
+	FS:  migrationsFS,
+	Dir: "database/migrations",
+	Env: os.Getenv("APP_ENV"),
+	OpenDB: func(ctx context.Context) (*sql.DB, migrate.Dialect, error) {
+		db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+		return db, migrate.PostgresDialect{}, err
+	},
+})
+
+// $ ./your-app migrate --force
+// $ ./your-app migrate:status
+// $ ./your-app migrate:rollback --step=1 --force`,
   },
 ];
 
+type Feature = {
+  title: string;
+  description: string;
+  href: string;
+  icon: ReactNode;
+};
+
+const features: Feature[] = [
+  {
+    title: 'Zero-Dependency Core',
+    description: 'Root go.mod relies strictly on the Go standard library—zero third-party runtime bloat.',
+    href: '/docs/getting-started/architecture',
+    icon: (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <path d="M12 2 2 7l10 5 10-5-10-5Z" />
+        <path d="m2 17 10 5 10-5" />
+        <path d="m2 12 10 5 10-5" />
+      </svg>
+    ),
+  },
+  {
+    title: 'Type-Safe Routing',
+    description: 'Built on net/http.ServeMux with isolated groups, generic handlers, and serialized Freeze().',
+    href: '/docs/guides/routing-and-groups',
+    icon: (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <path d="m16 18 6-6-6-6" />
+        <path d="m8 6-6 6 6 6" />
+      </svg>
+    ),
+  },
+  {
+    title: 'Validation & RFC 9457',
+    description: 'Recursive struct/slice/map validation with exact int64 bounds and structured 422 errors.',
+    href: '/docs/guides/validation-and-errors',
+    icon: (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+        <path d="m9 12 2 2 4-4" />
+      </svg>
+    ),
+  },
+  {
+    title: 'Auto OpenAPI 3.1',
+    description: 'Reflects directly over Go structs to serve /openapi.json and an offline /docs viewer.',
+    href: '/docs/guides/openapi',
+    icon: (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
+        <path d="M14 2v6h6" />
+        <path d="M16 13H8" />
+        <path d="M16 17H8" />
+      </svg>
+    ),
+  },
+  {
+    title: 'Dual-Version MCP',
+    description: 'Supports 2025-03-26 and stateless 2026-07-28 with fail-closed auth and trusted cancellation.',
+    href: '/docs/guides/mcp',
+    icon: (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <circle cx="12" cy="12" r="3" />
+        <path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4" />
+      </svg>
+    ),
+  },
+  {
+    title: 'Migrations & Telemetry',
+    description: 'Locked Postgres/MySQL/SQLite migrations, multi-format DSN redaction, and HTTP+MCP metrics.',
+    href: '/docs/guides/migrations-and-cli',
+    icon: (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <ellipse cx="12" cy="5" rx="9" ry="3" />
+        <path d="M3 5v14a9 3 0 0 0 18 0V5" />
+        <path d="M3 12a9 3 0 0 0 18 0" />
+      </svg>
+    ),
+  },
+];
+
+const packages = [
+  {name: 'velsu', desc: 'App, Handle, graceful shutdown', href: '/docs/getting-started/quickstart'},
+  {name: 'pkg/router', desc: 'ServeMux groups, Authorizer, Freeze', href: '/docs/guides/routing-and-groups'},
+  {name: 'pkg/middleware', desc: 'RequestID, Logger, Recover, CORS', href: '/docs/guides/middleware'},
+  {name: 'pkg/response', desc: 'JSON, Problem Details, SSE', href: '/docs/guides/sse-and-shutdown'},
+  {name: 'pkg/validate', desc: 'Recursive tags, CompileType', href: '/docs/guides/validation-and-errors'},
+  {name: 'pkg/openapi', desc: 'OpenAPI 3.1 & offline /docs', href: '/docs/guides/openapi'},
+  {name: 'pkg/mcp', desc: 'JSON-RPC 2.0 dual-version MCP', href: '/docs/guides/mcp'},
+  {name: 'pkg/migrate', desc: 'SQL/Go migrations & CLI', href: '/docs/guides/migrations-and-cli'},
+];
+
 export default function Home(): ReactNode {
-  const logoSrc = useBaseUrl('/img/velsu-icon-192.png');
+  const [activeTab, setActiveTab] = useState(codeTabs[0].id);
+  const [copied, setCopied] = useState(false);
+
+  const currentTab = codeTabs.find((t) => t.id === activeTab) ?? codeTabs[0];
+  const installCommand = 'go get github.com/nagakotesh1994/velsu';
+
+  const handleCopy = () => {
+    navigator.clipboard?.writeText(installCommand).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    });
+  };
 
   return (
     <Layout
       title="Zero-Dependency Go API Framework"
       description="Velsu is a standalone, zero-dependency, type-safe, AI-native Go API framework built on net/http.">
-      <header className={styles.hero}>
-        <div className={`container ${styles.heroInner}`}>
-          <div>
-            <div className={styles.badges}>
-              <span className={styles.badge}>Pre-release · Active Development</span>
-              <span className={`${styles.badge} ${styles.badgeCyan}`}>Apache 2.0</span>
-              <span className={styles.badge}>Go 1.24+ · 0 Core Deps</span>
-            </div>
-            <div className={styles.heroBrand}>
-              <img src={logoSrc} alt="Velsu logo" className={styles.heroLogo} />
-              <h1 className={styles.heroTitle}>Velsu</h1>
-            </div>
+      <div className={styles.page}>
+        {/* Hero */}
+        <header className={styles.hero}>
+          <div className={styles.heroInner}>
+            <Link to="/docs/roadmap" className={styles.announcement}>
+              <span className={styles.announcementDot} />
+              <span>Pre-release · Tested on Go 1.26 &amp; 1.27 with -race →</span>
+            </Link>
+
+            <h1 className={styles.heroTitle}>
+              The Go Framework for{' '}
+              <span className={styles.heroTitleAccent}>Web &amp; AI APIs</span>
+            </h1>
+
             <p className={styles.heroSubtitle}>
-              Zero-dependency, type-safe, AI-native Go API framework on standard <code>net/http</code>.
-              One struct drives decoding, validation, OpenAPI 3.1, and MCP tools.
+              Zero third-party dependencies in core. Built directly on standard{' '}
+              <code>net/http</code>—one Go struct drives decoding, validation, OpenAPI 3.1, and
+              hardened MCP tools.
             </p>
-            <div className={styles.installBox}>
-              <code>go get github.com/nagakotesh1994/velsu</code>
-            </div>
-            <div className={styles.buttons}>
-              <Link className="button button--lg button--velsu" to="/docs/getting-started/quickstart">
+
+            <div className={styles.heroActions}>
+              <Link className={styles.btnPrimary} to="/docs/getting-started/quickstart">
                 Get Started
               </Link>
-              <Link className="button button--lg button--outline button--info" to="/docs/tutorials/first-json-api">
-                Tutorials
-              </Link>
-              <Link
-                className="button button--lg button--secondary"
-                href="https://github.com/nagakotesh1994/velsu">
-                GitHub
+              <Link className={styles.btnSecondary} to="/docs/intro">
+                Read the Docs
               </Link>
             </div>
-          </div>
 
-          <div className={styles.heroCode}>
-            <div className={styles.heroCodeHeader}>main.go</div>
-            <CodeBlock language="go">{quickstartCode}</CodeBlock>
+            <div className={styles.installBar}>
+              <span className={styles.installPrompt}>$</span>
+              <span className={styles.installCmd}>{installCommand}</span>
+              <button type="button" className={styles.copyBtn} onClick={handleCopy}>
+                {copied ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* Stats Strip */}
+        <div className={styles.statsStrip}>
+          <div className={styles.statsGrid}>
+            <div className={styles.statItem}>
+              <div className={styles.statValue}>0</div>
+              <div className={styles.statLabel}>Core External Deps</div>
+            </div>
+            <div className={styles.statItem}>
+              <div className={styles.statValue}>2</div>
+              <div className={styles.statLabel}>MCP Revisions (2025 &amp; 2026)</div>
+            </div>
+            <div className={styles.statItem}>
+              <div className={styles.statValue}>3</div>
+              <div className={styles.statLabel}>Live-Tested SQL Dialects</div>
+            </div>
+            <div className={styles.statItem}>
+              <div className={styles.statValue}>Apache 2.0</div>
+              <div className={styles.statLabel}>Open-Source License</div>
+            </div>
           </div>
         </div>
-      </header>
 
-      <main>
+        {/* Interactive Code Showcase */}
         <section className={styles.section}>
-          <div className="container">
-            <h2 className={styles.sectionHeading}>Built for Clarity, Safety & Longevity</h2>
-            <p className={styles.sectionLead}>
-              Every capability listed below exists in the Velsu repository today—no stubs, no hidden runtime dependencies.
-            </p>
-            <div className={styles.grid}>
+          <div className={styles.container}>
+            <div className={styles.sectionHeader}>
+              <span className={styles.eyebrow}>Developer Experience</span>
+              <h2 className={styles.sectionTitle}>Write less glue. Ship safer APIs.</h2>
+              <p className={styles.sectionLead}>
+                Explore how Velsu turns idiomatic Go structs into validated endpoints, live OpenAPI
+                docs, AI-ready MCP tools, and locked database migrations.
+              </p>
+            </div>
+
+            <div className={styles.showcase}>
+              <div className={styles.tabBar} role="tablist" aria-label="Code examples">
+                {codeTabs.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={tab.id === currentTab.id}
+                    className={`${styles.tabBtn} ${tab.id === currentTab.id ? styles.tabBtnActive : ''}`}
+                    onClick={() => setActiveTab(tab.id)}>
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className={styles.editor}>
+                <div className={styles.editorHeader}>
+                  <div className={styles.editorDots}>
+                    <span className={styles.editorDot} />
+                    <span className={styles.editorDot} />
+                    <span className={styles.editorDot} />
+                  </div>
+                  <span className={styles.editorFile}>{currentTab.file}</span>
+                  <span />
+                </div>
+                <div className={styles.editorBody}>
+                  <CodeBlock language={currentTab.lang}>{currentTab.code}</CodeBlock>
+                </div>
+              </div>
+
+              <div className={styles.showcaseMeta}>
+                <span>{currentTab.summary}</span>
+                <Link to={currentTab.href} className={styles.showcaseLink}>
+                  {currentTab.cta} →
+                </Link>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Feature Grid */}
+        <section className={styles.sectionMuted}>
+          <div className={styles.container}>
+            <div className={styles.sectionHeader}>
+              <span className={styles.eyebrow}>Built-In Batteries</span>
+              <h2 className={styles.sectionTitle}>Everything you need. Nothing you don&apos;t.</h2>
+              <p className={styles.sectionLead}>
+                Every capability below exists in the repository today and runs under Go&apos;s race
+                detector in CI.
+              </p>
+            </div>
+
+            <div className={styles.featureGrid}>
               {features.map((f) => (
-                <div key={f.title} className={styles.card}>
+                <Link key={f.title} to={f.href} className={styles.featureCard}>
+                  <div className={styles.featureIcon}>{f.icon}</div>
                   <h3>{f.title}</h3>
                   <p>{f.description}</p>
-                </div>
+                  <span className={styles.featureArrow}>Learn more →</span>
+                </Link>
               ))}
             </div>
           </div>
         </section>
 
-        <section className={styles.sectionAlt}>
-          <div className="container">
-            <h2 className={styles.sectionHeading}>Zero-Dependency Core + Separate Integrations</h2>
-            <p className={styles.sectionLead}>
-              Third-party database drivers, SDK tests, and future heavy adapters live in isolated Go modules so core stays minimal.
-            </p>
+        {/* Core vs Isolated Modules */}
+        <section className={styles.section}>
+          <div className={styles.container}>
+            <div className={styles.sectionHeader}>
+              <span className={styles.eyebrow}>Architecture</span>
+              <h2 className={styles.sectionTitle}>Clean core. Isolated integrations.</h2>
+              <p className={styles.sectionLead}>
+                Third-party database drivers and SDK tests live in separate Go modules under{' '}
+                <code>integrations/</code> so your runtime stays lean.
+              </p>
+            </div>
+
             <div className={styles.archGrid}>
-              <div className={styles.archBox}>
-                <h3>Core Module (<code>go.mod</code> — 0 external deps)</h3>
-                <ul>
-                  <li><code>velsu</code> — <code>New()</code>, <code>App</code>, <code>Handle[Req, Res]</code>, graceful shutdown</li>
-                  <li><code>pkg/router</code> — <code>http.ServeMux</code> wrapper, groups, <code>Authorizer</code>, <code>Freeze()</code></li>
-                  <li><code>pkg/middleware</code> — <code>RequestID</code>, <code>Logger</code>, <code>Recover</code>, <code>CORS</code></li>
-                  <li><code>pkg/response</code> — Buffered JSON, RFC 9457 Problem Details, SSE</li>
-                  <li><code>pkg/validate</code> & <code>pkg/openapi</code> — Validation & OpenAPI 3.1</li>
-                  <li><code>pkg/mcp</code> — Dual-version MCP (<code>2025-03-26</code> & <code>2026-07-28</code>)</li>
-                  <li><code>pkg/telemetry</code> — Atomic metrics & Prometheus exposition</li>
-                  <li><code>pkg/migrate</code> & <code>cmd/velsu</code> — SQL/Go migrations & CLI</li>
+              <div className={styles.archCard}>
+                <span className={styles.archBadge}>0 External Deps</span>
+                <h3>Core Module</h3>
+                <p>Strictly Go standard library packages in root go.mod.</p>
+                <ul className={styles.archList}>
+                  <li>
+                    <code>velsu</code>
+                    <span>App lifecycle &amp; graceful shutdown</span>
+                  </li>
+                  <li>
+                    <code>pkg/router</code>
+                    <span>ServeMux groups, Authorizer, Freeze()</span>
+                  </li>
+                  <li>
+                    <code>pkg/validate</code>
+                    <span>Recursive struct-tag validator</span>
+                  </li>
+                  <li>
+                    <code>pkg/openapi</code>
+                    <span>OpenAPI 3.1.0 &amp; offline /docs</span>
+                  </li>
+                  <li>
+                    <code>pkg/mcp</code>
+                    <span>Dual-version JSON-RPC 2.0 MCP</span>
+                  </li>
+                  <li>
+                    <code>pkg/migrate</code>
+                    <span>Postgres, MySQL &amp; SQLite migrations</span>
+                  </li>
                 </ul>
               </div>
-              <div className={`${styles.archBox} ${styles.archBoxCyan}`}>
-                <h3>Isolated Modules (<code>integrations/*/go.mod</code>)</h3>
-                <ul>
-                  <li><code>integrations/mcpsdk</code> — Official <code>modelcontextprotocol/go-sdk v1.9.1</code> interop tests</li>
-                  <li><code>integrations/migrate-tests</code> — Real <code>modernc.org/sqlite v1.64.0</code> + optional <code>pgx/v5 v5.14.1</code> tests</li>
-                  <li><em>Planned:</em> <code>integrations/db</code>, <code>integrations/valkey</code>, <code>integrations/storage-s3</code>, <code>integrations/otel</code></li>
+
+              <div className={styles.archCard}>
+                <span className={`${styles.archBadge} ${styles.archBadgeNeutral}`}>
+                  Separate go.mod
+                </span>
+                <h3>Integration Modules</h3>
+                <p>Opt-in drivers and interoperability suites kept out of core.</p>
+                <ul className={styles.archList}>
+                  <li>
+                    <code>integrations/mcpsdk</code>
+                    <span>Official Go MCP SDK v1.9.1 interop</span>
+                  </li>
+                  <li>
+                    <code>modernc.org/sqlite</code>
+                    <span>Real SQLite + cross-process lock tests</span>
+                  </li>
+                  <li>
+                    <code>jackc/pgx/v5</code>
+                    <span>Live PostgreSQL 16 test suite</span>
+                  </li>
+                  <li>
+                    <code>go-sql-driver/mysql</code>
+                    <span>Live MySQL 8 FK &amp; lock test suite</span>
+                  </li>
                 </ul>
-                <p>
-                  <Link to="/docs/getting-started/architecture">Read the Architecture guide →</Link>
+                <p style={{marginTop: '1.25rem', marginBottom: 0}}>
+                  <Link to="/docs/getting-started/architecture" className={styles.showcaseLink}>
+                    Explore the architecture →
+                  </Link>
                 </p>
               </div>
             </div>
           </div>
         </section>
-      </main>
+
+        {/* Package Ecosystem Strip */}
+        <section className={styles.sectionMuted}>
+          <div className={styles.container}>
+            <div className={styles.sectionHeader}>
+              <span className={styles.eyebrow}>Packages</span>
+              <h2 className={styles.sectionTitle}>Modular by design</h2>
+              <p className={styles.sectionLead}>Jump straight into any package guide.</p>
+            </div>
+            <div className={styles.pkgGrid}>
+              {packages.map((p) => (
+                <Link key={p.name} to={p.href} className={styles.pkgCard}>
+                  <div className={styles.pkgName}>{p.name}</div>
+                  <div className={styles.pkgDesc}>{p.desc}</div>
+                </Link>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        {/* Final CTA */}
+        <section className={styles.ctaBand}>
+          <div className={styles.container}>
+            <h2 className={styles.ctaTitle}>Build your next Go API with clarity.</h2>
+            <p className={styles.ctaLead}>
+              Start with a minimal REST endpoint and opt into validation, OpenAPI, MCP tools, and
+              migrations as your app grows.
+            </p>
+            <div className={styles.heroActions}>
+              <Link className={styles.btnPrimary} to="/docs/getting-started/quickstart">
+                Get Started
+              </Link>
+              <Link className={styles.btnSecondary} to="/docs/tutorials/first-json-api">
+                Follow the Tutorials
+              </Link>
+            </div>
+          </div>
+        </section>
+      </div>
     </Layout>
   );
 }

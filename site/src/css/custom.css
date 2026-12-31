@@ -1,81 +1,162 @@
-/* Velsu brand palette:
- * Midnight Navy:     #0F172A
- * Temple Gold:       #F59E0B
- * Vermilion Saffron: #EA580C
- * Electric Cyan:     #0EA5E9
- * Ivory:             #F8FAFC
+/* Velsu — Laravel-inspired editorial light/dark theme
+ * Primary Accent: Vermilion Saffron (#EA580C / #F97316)
+ * Light Canvas:   #FDFDFD / #F4F4F5 with crisp hairline borders (#E4E4E7)
+ * Dark Canvas:    #0A0A0B / #111113 with crisp hairline borders (#27272A)
  */
 
 :root {
-  --velsu-navy: #0f172a;
-  --velsu-gold: #f59e0b;
-  --velsu-saffron: #ea580c;
-  --velsu-cyan: #0ea5e9;
-  --velsu-ivory: #f8fafc;
+  --velsu-accent: #ea580c;
+  --velsu-accent-bright: #f97316;
+  --velsu-accent-soft: rgba(234, 88, 12, 0.08);
+  --velsu-accent-border: rgba(234, 88, 12, 0.28);
+  --velsu-bg: #fdfdfd;
+  --velsu-surface: #ffffff;
+  --velsu-surface-muted: #f6f6f7;
+  --velsu-border: #e4e4e7;
+  --velsu-text: #09090b;
+  --velsu-text-muted: #52525b;
+  --velsu-grid-line: rgba(9, 9, 11, 0.045);
 
-  --ifm-color-primary: #d97706;
+  --ifm-color-primary: #ea580c;
   --ifm-color-primary-dark: #c2410c;
   --ifm-color-primary-darker: #9a3412;
   --ifm-color-primary-darkest: #7c2d12;
-  --ifm-color-primary-light: #f59e0b;
-  --ifm-color-primary-lighter: #fbbf24;
-  --ifm-color-primary-lightest: #fcd34d;
-  --ifm-background-color: #f8fafc;
-  --ifm-navbar-background-color: #f8fafc;
-  --ifm-code-font-size: 94%;
-  --docusaurus-highlighted-code-line-bg: rgba(245, 158, 11, 0.14);
+  --ifm-color-primary-light: #f97316;
+  --ifm-color-primary-lighter: #fb923c;
+  --ifm-color-primary-lightest: #fdba74;
+
+  --ifm-background-color: #fdfdfd;
+  --ifm-background-surface-color: #ffffff;
+  --ifm-navbar-background-color: rgba(253, 253, 253, 0.86);
+  --ifm-navbar-shadow: none;
+  --ifm-footer-background-color: #09090b;
+  --ifm-font-color-base: #18181b;
+  --ifm-heading-color: #09090b;
+  --ifm-font-family-base: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --ifm-font-family-monospace: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --ifm-code-font-size: 92%;
+  --ifm-toc-border-color: #e4e4e7;
+  --ifm-global-radius: 0.625rem;
+  --docusaurus-highlighted-code-line-bg: rgba(234, 88, 12, 0.1);
 }
 
 [data-theme='dark'] {
-  --ifm-color-primary: #f59e0b;
+  --velsu-accent: #f97316;
+  --velsu-accent-bright: #fb923c;
+  --velsu-accent-soft: rgba(249, 115, 22, 0.12);
+  --velsu-accent-border: rgba(249, 115, 22, 0.35);
+  --velsu-bg: #0a0a0b;
+  --velsu-surface: #111113;
+  --velsu-surface-muted: #141417;
+  --velsu-border: #27272a;
+  --velsu-text: #fafafa;
+  --velsu-text-muted: #a1a1aa;
+  --velsu-grid-line: rgba(255, 255, 255, 0.045);
+
+  --ifm-color-primary: #f97316;
   --ifm-color-primary-dark: #ea580c;
   --ifm-color-primary-darker: #c2410c;
   --ifm-color-primary-darkest: #9a3412;
-  --ifm-color-primary-light: #fbbf24;
-  --ifm-color-primary-lighter: #fcd34d;
-  --ifm-color-primary-lightest: #fde68a;
+  --ifm-color-primary-light: #fb923c;
+  --ifm-color-primary-lighter: #fdba74;
+  --ifm-color-primary-lightest: #fed7aa;
 
-  --ifm-background-color: #0f172a;
-  --ifm-background-surface-color: #162036;
-  --ifm-navbar-background-color: #0f172a;
-  --ifm-footer-background-color: #090e1a;
-  --ifm-font-color-base: #f8fafc;
-  --ifm-link-color: #0ea5e9;
-  --ifm-toc-border-color: rgba(248, 250, 252, 0.12);
-  --docusaurus-highlighted-code-line-bg: rgba(14, 165, 233, 0.18);
+  --ifm-background-color: #0a0a0b;
+  --ifm-background-surface-color: #111113;
+  --ifm-navbar-background-color: rgba(10, 10, 11, 0.85);
+  --ifm-footer-background-color: #050506;
+  --ifm-font-color-base: #e4e4e7;
+  --ifm-heading-color: #fafafa;
+  --ifm-link-color: #fb923c;
+  --ifm-toc-border-color: #27272a;
+  --docusaurus-highlighted-code-line-bg: rgba(249, 115, 22, 0.16);
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 .navbar {
-  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--velsu-border);
+  height: 64px;
+}
+
+.navbar__title {
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  font-size: 1.08rem;
+}
+
+.navbar__link {
+  font-weight: 500;
+  font-size: 0.92rem;
+}
+
+.navbar__logo {
+  height: 30px;
+  margin-right: 0.5rem;
 }
 
 .navbar__logo img {
   border-radius: 7px;
-  background: rgba(248, 250, 252, 0.94);
-  padding: 2px;
+  display: block;
 }
 
 .footer {
-  border-top: 1px solid rgba(245, 158, 11, 0.2);
+  border-top: 1px solid var(--velsu-border);
+  padding: 3.5rem 0 2.5rem;
+}
+
+.footer__title {
+  font-size: 0.85rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  text-transform: uppercase;
+  color: #a1a1aa;
+}
+
+.footer__link-item {
+  font-size: 0.9rem;
+  color: #d4d4d8;
+}
+
+.footer__link-item:hover {
+  color: #f97316;
+  text-decoration: none;
+}
+
+.footer__copyright {
+  margin-top: 2rem;
+  font-size: 0.85rem;
+  color: #71717a;
 }
 
 a {
-  text-underline-offset: 2px;
+  text-underline-offset: 3px;
+}
+
+.markdown h1 {
+  letter-spacing: -0.03em;
+  font-weight: 800;
 }
 
 .markdown h2 {
-  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+  letter-spacing: -0.02em;
+  font-weight: 700;
+  border-bottom: 1px solid var(--velsu-border);
   padding-bottom: 0.35rem;
 }
 
-.button--velsu {
-  background: linear-gradient(135deg, #f59e0b, #ea580c);
-  color: #0f172a;
-  border: none;
-  font-weight: 700;
+.menu__link {
+  font-size: 0.9rem;
+  border-radius: 6px;
 }
 
-.button--velsu:hover {
-  color: #0f172a;
-  filter: brightness(1.06);
+.menu__link--active:not(.menu__link--sublist) {
+  background: var(--velsu-accent-soft);
+  color: var(--velsu-accent);
+  font-weight: 600;
 }
