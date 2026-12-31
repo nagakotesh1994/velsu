@@ -1,0 +1,144 @@
+import {themes as prismThemes} from 'prism-react-renderer';
+import type {Config} from '@docusaurus/types';
+import type * as Preset from '@docusaurus/preset-classic';
+
+// Moving to a custom domain later (e.g. https://velsu.dev) only requires
+// updating `url` and changing `baseUrl` from '/velsu/' to '/'.
+const config: Config = {
+  title: 'Velsu',
+  tagline: 'Zero-dependency, type-safe, AI-native Go API framework on net/http',
+  favicon: 'img/favicon.svg',
+
+  future: {
+    v4: true,
+  },
+
+  url: 'https://nagakotesh1994.github.io',
+  baseUrl: '/velsu/',
+  organizationName: 'nagakotesh1994',
+  projectName: 'velsu',
+  trailingSlash: false,
+
+  onBrokenLinks: 'throw',
+  markdown: {
+    mermaid: true,
+    hooks: {
+      onBrokenMarkdownLinks: 'throw',
+    },
+  },
+
+  themes: [
+    '@docusaurus/theme-mermaid',
+    [
+      '@easyops-cn/docusaurus-search-local',
+      {
+        hashed: true,
+        language: ['en'],
+        docsRouteBasePath: '/docs',
+        indexBlog: false,
+        highlightSearchTermsOnTargetPage: true,
+      },
+    ],
+  ],
+
+  i18n: {
+    defaultLocale: 'en',
+    locales: ['en'],
+  },
+
+  presets: [
+    [
+      'classic',
+      {
+        docs: {
+          sidebarPath: './sidebars.ts',
+          routeBasePath: 'docs',
+          editUrl: 'https://github.com/nagakotesh1994/velsu/tree/main/site/',
+        },
+        blog: false,
+        theme: {
+          customCss: './src/css/custom.css',
+        },
+      } satisfies Preset.Options,
+    ],
+  ],
+
+  themeConfig: {
+    colorMode: {
+      defaultMode: 'dark',
+      disableSwitch: false,
+      respectPrefersColorScheme: false,
+    },
+    navbar: {
+      title: 'Velsu',
+      logo: {
+        alt: 'Velsu Icon',
+        src: 'img/velsu-icon.svg',
+      },
+      items: [
+        {
+          type: 'docSidebar',
+          sidebarId: 'docsSidebar',
+          position: 'left',
+          label: 'Docs',
+        },
+        {
+          to: '/docs/tutorials/first-json-api',
+          position: 'left',
+          label: 'Tutorials',
+        },
+        {
+          to: '/docs/roadmap',
+          position: 'left',
+          label: 'Roadmap',
+        },
+        {
+          href: 'https://github.com/nagakotesh1994/velsu',
+          label: 'GitHub',
+          position: 'right',
+        },
+      ],
+    },
+    footer: {
+      style: 'dark',
+      links: [
+        {
+          title: 'Documentation',
+          items: [
+            {label: 'Overview', to: '/docs/intro'},
+            {label: 'Quickstart', to: '/docs/getting-started/quickstart'},
+            {label: 'Architecture', to: '/docs/getting-started/architecture'},
+          ],
+        },
+        {
+          title: 'Tutorials',
+          items: [
+            {label: 'First JSON API', to: '/docs/tutorials/first-json-api'},
+            {label: 'Validation & OpenAPI', to: '/docs/tutorials/validation-and-openapi'},
+            {label: 'MCP Tools', to: '/docs/tutorials/mcp-tools'},
+          ],
+        },
+        {
+          title: 'Project',
+          items: [
+            {label: 'Roadmap', to: '/docs/roadmap'},
+            {label: 'Contributing', to: '/docs/contributing'},
+            {label: 'Apache 2.0 License', href: 'https://github.com/nagakotesh1994/velsu/blob/main/LICENSE'},
+            {label: 'GitHub', href: 'https://github.com/nagakotesh1994/velsu'},
+          ],
+        },
+      ],
+      copyright: `Copyright © ${new Date().getFullYear()} Velsu Contributors. Pre-release software licensed under Apache 2.0.`,
+    },
+    prism: {
+      theme: prismThemes.github,
+      darkTheme: prismThemes.dracula,
+      additionalLanguages: ['go', 'bash', 'json', 'yaml', 'sql', 'powershell'],
+    },
+    mermaid: {
+      theme: {light: 'neutral', dark: 'dark'},
+    },
+  } satisfies Preset.ThemeConfig,
+};
+
+export default config;

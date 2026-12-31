@@ -22,3 +22,9 @@ coverage.html
 .idea/
 .DS_Store
 Thumbs.db
+
+# Docusaurus documentation site
+site/node_modules/
+site/build/
+site/.docusaurus/
+site/.cache-loader/

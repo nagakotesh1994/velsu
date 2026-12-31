@@ -1,0 +1,185 @@
+.hero {
+  background: radial-gradient(circle at 20% 20%, rgba(245, 158, 11, 0.18), transparent 42%),
+    radial-gradient(circle at 80% 10%, rgba(14, 165, 233, 0.16), transparent 38%),
+    #0f172a;
+  color: #f8fafc;
+  padding: 4.5rem 0 3.75rem;
+  border-bottom: 1px solid rgba(245, 158, 11, 0.25);
+}
+
+.heroInner {
+  display: grid;
+  grid-template-columns: 1.15fr 1fr;
+  gap: 2.5rem;
+  align-items: center;
+}
+
+.badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.badge {
+  display: inline-block;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.badgeCyan {
+  border-color: rgba(14, 165, 233, 0.45);
+  color: #7dd3fc;
+  background: rgba(14, 165, 233, 0.1);
+}
+
+.heroBrand {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  margin-bottom: 0.6rem;
+}
+
+.heroLogo {
+  width: 56px;
+  height: 56px;
+}
+
+.heroTitle {
+  font-size: 3.1rem;
+  line-height: 1.05;
+  margin: 0;
+  color: #f8fafc;
+}
+
+.heroSubtitle {
+  font-size: 1.15rem;
+  line-height: 1.6;
+  color: #cbd5e1;
+  max-width: 540px;
+  margin: 0.85rem 0 1.35rem;
+}
+
+.installBox {
+  display: inline-flex;
+  align-items: center;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(14, 165, 233, 0.35);
+  border-radius: 8px;
+  padding: 0.55rem 0.95rem;
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.88rem;
+  color: #e2e8f0;
+  margin-bottom: 1.5rem;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.heroCode {
+  background: #090e1a;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.heroCodeHeader {
+  padding: 0.5rem 0.9rem;
+  font-size: 0.78rem;
+  font-family: var(--ifm-font-family-monospace);
+  color: #94a3b8;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(15, 23, 42, 0.8);
+}
+
+.section {
+  padding: 4rem 0;
+}
+
+.sectionAlt {
+  padding: 4rem 0;
+  background: rgba(15, 23, 42, 0.04);
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+[data-theme='dark'] .sectionAlt {
+  background: #0b1222;
+}
+
+.sectionHeading {
+  text-align: center;
+  margin-bottom: 0.5rem;
+}
+
+.sectionLead {
+  text-align: center;
+  opacity: 0.8;
+  max-width: 680px;
+  margin: 0 auto 2.5rem;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.25rem;
+}
+
+.card {
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 10px;
+  padding: 1.25rem 1.3rem;
+  background: var(--ifm-background-surface-color);
+  height: 100%;
+}
+
+.card h3 {
+  margin-bottom: 0.45rem;
+  font-size: 1.05rem;
+}
+
+.card p {
+  margin: 0;
+  font-size: 0.93rem;
+  opacity: 0.86;
+}
+
+.archGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.5rem;
+  max-width: 960px;
+  margin: 0 auto;
+}
+
+.archBox {
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 10px;
+  padding: 1.35rem 1.5rem;
+  background: var(--ifm-background-surface-color);
+}
+
+.archBoxCyan {
+  border-color: rgba(14, 165, 233, 0.35);
+}
+
+@media (max-width: 996px) {
+  .heroInner,
+  .grid,
+  .archGrid {
+    grid-template-columns: 1fr;
+  }
+  .heroTitle {
+    font-size: 2.4rem;
+  }
+}
