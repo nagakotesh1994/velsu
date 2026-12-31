@@ -3,9 +3,11 @@ package response
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // SSEEvent represents a single Server-Sent Event frame.
@@ -23,11 +25,17 @@ type SSEWriter struct {
 	rc *http.ResponseController
 }
 
-// NewSSE configures w for Server-Sent Events, sends 200 OK headers, and flushes
-// immediately. It returns an error if the underlying ResponseWriter does not
-// support flushing.
+// NewSSE configures w for Server-Sent Events, clears any server-wide write
+// deadline when supported, sends 200 OK headers, and flushes immediately.
+// It returns an error if the underlying ResponseWriter does not support flushing.
 func NewSSE(w http.ResponseWriter) (*SSEWriter, error) {
 	rc := http.NewResponseController(w)
+
+	// Clear any server-wide WriteTimeout so long-lived SSE streams are not
+	// terminated prematurely. Ignore ErrNotSupported (e.g. httptest.ResponseRecorder).
+	if err := rc.SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return nil, fmt.Errorf("sse: failed to clear write deadline: %w", err)
+	}
 
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -41,6 +49,12 @@ func NewSSE(w http.ResponseWriter) (*SSEWriter, error) {
 	}
 
 	return &SSEWriter{w: w, rc: rc}, nil
+}
+
+// SetWriteDeadline sets the write deadline on the underlying connection.
+// A zero time disables the deadline.
+func (s *SSEWriter) SetWriteDeadline(deadline time.Time) error {
+	return s.rc.SetWriteDeadline(deadline)
 }
 
 // Send writes a formatted SSEEvent frame and flushes the response.

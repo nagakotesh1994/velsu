@@ -1,12 +1,19 @@
 // Package mcp exposes opted-in Velsu typed routes as Model Context Protocol
-// (MCP) tools over a zero-dependency JSON-RPC 2.0 HTTP endpoint.
+// (MCP) tools over a zero-dependency JSON-RPC 2.0 HTTP endpoint supporting both
+// the 2025-03-26 Streamable HTTP revision and the stateless 2026-07-28 revision.
 package mcp
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync"
@@ -17,23 +24,32 @@ import (
 )
 
 const (
-	// ProtocolVersion is the MCP protocol version reported during initialize.
-	ProtocolVersion = "2025-03-26"
+	// ProtocolVersion20250326 is the Streamable HTTP MCP protocol revision.
+	ProtocolVersion20250326 = "2025-03-26"
+	// ProtocolVersion20260728 is the stateless MCP protocol revision.
+	ProtocolVersion20260728 = "2026-07-28"
+	// ProtocolVersion is the default MCP protocol version (kept for compatibility).
+	ProtocolVersion = ProtocolVersion20250326
+
+	// HeaderProtocolVersion is the HTTP header carrying the MCP protocol revision.
+	HeaderProtocolVersion = "MCP-Protocol-Version"
+	// HeaderMethod is the HTTP routing header carrying the JSON-RPC method name (2026-07-28).
+	HeaderMethod = "Mcp-Method"
+	// HeaderName is the HTTP routing header carrying the tool name for tools/call (2026-07-28).
+	HeaderName = "Mcp-Name"
+
 	// DefaultPath is the default HTTP route path for the MCP JSON-RPC endpoint.
 	DefaultPath = "/mcp"
 	// defaultMaxBodyBytes caps incoming JSON-RPC request payloads at 1 MiB.
 	defaultMaxBodyBytes int64 = 1 << 20
+	// defaultMaxBatchSize caps incoming JSON-RPC 2.0 batch arrays.
+	defaultMaxBatchSize = 32
 )
 
-// JSON-RPC 2.0 standard error codes.
-const (
-	errCodeParseError     = -32700
-	errCodeInvalidRequest = -32600
-	errCodeMethodNotFound = -32601
-	errCodeInvalidParams  = -32602
+var (
+	emptyType                 = reflect.TypeOf(router.Empty{})
+	supportedProtocolVersions = []string{ProtocolVersion20250326, ProtocolVersion20260728}
 )
-
-var emptyType = reflect.TypeOf(router.Empty{})
 
 // Config configures the MCP HTTP endpoint mounted by Register.
 type Config struct {
@@ -41,6 +57,36 @@ type Config struct {
 	Version      string
 	Path         string
 	MaxBodyBytes int64
+	// MaxBatchSize limits the number of messages allowed in a single 2025-03-26
+	// JSON-RPC batch array. Defaults to 32.
+	MaxBatchSize int
+
+	// AllowedOrigins lists origins permitted to call the MCP endpoint from
+	// browsers (per MCP 2025-03-26 Streamable HTTP DNS rebinding protection).
+	// When a request carries an Origin header, it MUST match an entry in this
+	// list or it is rejected with HTTP 403. An empty list rejects all requests
+	// that include an Origin header (non-browser clients without Origin are
+	// allowed unless RequireOrigin is true).
+	AllowedOrigins []string
+
+	// RequireOrigin rejects requests that omit the Origin header with HTTP 403.
+	RequireOrigin bool
+
+	// Authenticator optionally authenticates incoming HTTP requests at the MCP
+	// transport boundary before any JSON-RPC dispatch. Return a derived context
+	// and nil error to allow, or an error (ideally *response.ProblemError) to deny.
+	// Non-ProblemError errors are returned as HTTP 401 UNAUTHORIZED.
+	Authenticator func(r *http.Request) (context.Context, error)
+
+	// ToolAuthorizer optionally enforces explicit per-tool permissions before
+	// invoking the tool handler (in addition to route/group Authorizers).
+	ToolAuthorizer func(ctx context.Context, toolName string) error
+
+	// CancelScope optionally returns a caller-isolation key for matching
+	// notifications/cancelled against in-flight request IDs. When nil, a
+	// SHA-256 hash of Authorization (or Mcp-Session-Id when present) is used
+	// so distinct authenticated callers cannot cancel each other's requests.
+	CancelScope func(ctx context.Context) string
 }
 
 func (c *Config) applyDefaults() {
@@ -56,6 +102,9 @@ func (c *Config) applyDefaults() {
 	if c.MaxBodyBytes <= 0 {
 		c.MaxBodyBytes = defaultMaxBodyBytes
 	}
+	if c.MaxBatchSize <= 0 {
+		c.MaxBatchSize = defaultMaxBatchSize
+	}
 }
 
 // Tool describes an MCP tool derived from a Velsu route.
@@ -70,29 +119,26 @@ type registeredTool struct {
 	invoker router.MCPInvoker
 }
 
-type rpcRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
+type requestMeta struct {
+	ProtocolVersion string `json:"protocolVersion,omitempty"`
 }
 
-type rpcResponse struct {
-	JSONRPC string    `json:"jsonrpc"`
-	ID      any       `json:"id"`
-	Result  any       `json:"result,omitempty"`
-	Error   *rpcError `json:"error,omitempty"`
-}
-
-type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+type envelopeParams struct {
+	Meta *requestMeta `json:"_meta,omitempty"`
 }
 
 type initializeResult struct {
 	ProtocolVersion string         `json:"protocolVersion"`
 	Capabilities    map[string]any `json:"capabilities"`
 	ServerInfo      serverInfo     `json:"serverInfo"`
+}
+
+type discoverResult struct {
+	ProtocolVersion           string         `json:"protocolVersion"`
+	SupportedProtocolVersions []string       `json:"supportedProtocolVersions"`
+	Capabilities              map[string]any `json:"capabilities"`
+	ServerInfo                serverInfo     `json:"serverInfo"`
+	Meta                      map[string]any `json:"_meta"`
 }
 
 type serverInfo struct {
@@ -107,6 +153,12 @@ type listToolsResult struct {
 type callToolParams struct {
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Meta      *requestMeta    `json:"_meta,omitempty"`
+}
+
+type cancelParams struct {
+	RequestID json.RawMessage `json:"requestId"`
+	Reason    string          `json:"reason,omitempty"`
 }
 
 type callToolContent struct {
@@ -115,13 +167,18 @@ type callToolContent struct {
 }
 
 type callToolResult struct {
-	Content []callToolContent `json:"content"`
-	IsError bool              `json:"isError"`
+	ResultType string            `json:"resultType,omitempty"`
+	Content    []callToolContent `json:"content"`
+	IsError    bool              `json:"isError"`
 }
 
 // ListTools returns the MCP Tool definitions for all opted-in routes registered on r.
+// Panics if duplicate tool names exist; use ValidateTools to check without panicking.
 func ListTools(r router.Registrar) []Tool {
-	registered := collectTools(r)
+	registered, err := collectTools(r)
+	if err != nil {
+		panic(err.Error())
+	}
 	tools := make([]Tool, len(registered))
 	for i, rt := range registered {
 		tools[i] = rt.tool
@@ -129,17 +186,27 @@ func ListTools(r router.Registrar) []Tool {
 	return tools
 }
 
-func collectTools(r router.Registrar) []registeredTool {
+// ValidateTools verifies that opted-in MCP tools registered on r have unique names.
+func ValidateTools(r router.Registrar) error {
+	_, err := collectTools(r)
+	return err
+}
+
+func collectTools(r router.Registrar) ([]registeredTool, error) {
 	routes := r.BaseRouter().Routes()
 	out := make([]registeredTool, 0)
+	seen := make(map[string]string)
+
 	for _, rt := range routes {
 		if !rt.IsTyped || !rt.MCPTool || rt.MCPInvoker == nil {
 			continue
 		}
-		name := rt.MCPToolName
-		if name == "" {
-			name = deriveToolName(rt)
+		name := router.ResolveMCPToolName(rt)
+		if prev, exists := seen[name]; exists {
+			return nil, fmt.Errorf("mcp: duplicate tool name %q (patterns %q and %q)", name, prev, rt.Pattern)
 		}
+		seen[name] = rt.Pattern
+
 		desc := rt.MCPToolDescription
 		if desc == "" {
 			desc = rt.Summary
@@ -164,191 +231,448 @@ func collectTools(r router.Registrar) []registeredTool {
 			invoker: rt.MCPInvoker,
 		})
 	}
-	return out
+	return out, nil
 }
 
-func deriveToolName(rt router.RouteInfo) string {
-	if rt.OperationID != "" {
-		return rt.OperationID
-	}
-	replacer := strings.NewReplacer("/", "_", "{", "", "}", "", " ", "_")
-	return strings.Trim(strings.ToLower(rt.Method+"_"+replacer.Replace(rt.Path)), "_")
+type server struct {
+	cfg            Config
+	logger         *slog.Logger
+	allowedOrigins map[string]struct{}
+	cancels        *cancellationRegistry
+
+	once    sync.Once
+	tools   []Tool
+	toolMap map[string]registeredTool
+	initErr error
+	base    *router.Router
 }
 
-// Register mounts POST <Path> (default /mcp) serving MCP JSON-RPC 2.0 requests.
-// Tools are indexed lazily on the first request so routes registered before or
-// after Register are both discovered.
+func (s *server) initIndex() error {
+	s.once.Do(func() {
+		s.base.Freeze()
+		collected, err := collectTools(s.base)
+		if err != nil {
+			s.initErr = err
+			return
+		}
+		s.tools = make([]Tool, len(collected))
+		s.toolMap = make(map[string]registeredTool, len(collected))
+		for i, item := range collected {
+			s.tools[i] = item.tool
+			s.toolMap[item.tool.Name] = item
+		}
+	})
+	return s.initErr
+}
+
+// Register mounts POST <Path> (default /mcp) serving MCP JSON-RPC 2.0 requests
+// for both the 2025-03-26 Streamable HTTP revision and the stateless 2026-07-28 revision.
+// On the first request, Register freezes the router and indexes opted-in tools
+// so REST and MCP cannot drift out of sync.
 func Register(r router.Registrar, cfg Config) {
 	cfg.applyDefaults()
 	base := r.BaseRouter()
-	logger := base.Logger()
 
-	var (
-		once    sync.Once
-		tools   []Tool
-		toolMap map[string]registeredTool
-	)
+	allowedOrigins := make(map[string]struct{}, len(cfg.AllowedOrigins))
+	for _, raw := range cfg.AllowedOrigins {
+		if norm, ok := normalizeOrigin(raw); ok {
+			allowedOrigins[norm] = struct{}{}
+		}
+	}
 
-	initIndex := func() {
-		once.Do(func() {
-			collected := collectTools(base)
-			tools = make([]Tool, len(collected))
-			toolMap = make(map[string]registeredTool, len(collected))
-			for i, item := range collected {
-				tools[i] = item.tool
-				toolMap[item.tool.Name] = item
+	srv := &server{
+		cfg:            cfg,
+		logger:         base.Logger(),
+		allowedOrigins: allowedOrigins,
+		cancels:        newCancellationRegistry(),
+		base:           base,
+	}
+
+	base.Post(cfg.Path, srv.handleHTTP)
+}
+
+func (s *server) handleHTTP(w http.ResponseWriter, req *http.Request) {
+	if err := validateOrigin(req, s.allowedOrigins, s.cfg.RequireOrigin); err != nil {
+		if writeErr := response.FromError(w, err); writeErr != nil {
+			s.logger.ErrorContext(req.Context(), "failed to write MCP origin rejection response", slog.Any("error", writeErr))
+		}
+		return
+	}
+
+	ctx := req.Context()
+	if s.cfg.Authenticator != nil {
+		authedCtx, err := s.cfg.Authenticator(req)
+		if err != nil {
+			var pe *response.ProblemError
+			if !errors.As(err, &pe) {
+				err = response.WrapProblemError(http.StatusUnauthorized, "UNAUTHORIZED", "authentication required", err)
 			}
+			if writeErr := response.FromError(w, err); writeErr != nil {
+				s.logger.ErrorContext(ctx, "failed to write MCP auth error response", slog.Any("error", writeErr))
+			}
+			return
+		}
+		if authedCtx != nil {
+			ctx = authedCtx
+			req = req.WithContext(ctx)
+		}
+	}
+
+	headerVersion := strings.TrimSpace(req.Header.Get(HeaderProtocolVersion))
+	if headerVersion != "" && !isSupportedVersion(headerVersion) {
+		if writeErr := response.Error(w, http.StatusBadRequest, "UNSUPPORTED_PROTOCOL_VERSION", "unsupported MCP-Protocol-Version header"); writeErr != nil {
+			s.logger.ErrorContext(ctx, "failed to write MCP version error response", slog.Any("error", writeErr))
+		}
+		return
+	}
+
+	if err := s.initIndex(); err != nil {
+		s.logger.ErrorContext(ctx, "failed to initialize MCP tool registry", slog.Any("error", err))
+		if writeErr := response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "an internal error occurred"); writeErr != nil {
+			s.logger.ErrorContext(ctx, "failed to write MCP init error response", slog.Any("error", writeErr))
+		}
+		return
+	}
+
+	body, err := readBoundedBody(req.Body, s.cfg.MaxBodyBytes)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			if writeErr := response.Error(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size"); writeErr != nil {
+				s.logger.ErrorContext(ctx, "failed to write MCP payload-too-large response", slog.Any("error", writeErr))
+			}
+			return
+		}
+		s.writeJSON(w, req, makeRPCError(nullID, errCodeParseError, "failed to read request body"))
+		return
+	}
+
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		s.writeJSON(w, req, makeRPCError(nullID, errCodeParseError, "empty JSON body"))
+		return
+	}
+
+	headerMethod := strings.TrimSpace(req.Header.Get(HeaderMethod))
+	headerName := strings.TrimSpace(req.Header.Get(HeaderName))
+
+	if isBatchPayload(trimmed) {
+		// Stateless 2026-07-28 revision does not use JSON-RPC batch arrays.
+		if headerVersion == ProtocolVersion20260728 {
+			s.writeJSON(w, req, makeRPCError(nullID, errCodeInvalidRequest, "batch requests are not supported in MCP "+ProtocolVersion20260728))
+			return
+		}
+		s.handleBatch(w, req, trimmed, headerVersion, headerMethod, headerName)
+		return
+	}
+
+	resp, hasResp := s.handleMessage(req, trimmed, headerVersion, headerMethod, headerName)
+	if !hasResp {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	s.writeJSON(w, req, resp)
+}
+
+func (s *server) handleBatch(w http.ResponseWriter, req *http.Request, trimmed []byte, headerVersion, headerMethod, headerName string) {
+	items, err := parseBatchItems(trimmed)
+	if err != nil {
+		s.writeJSON(w, req, makeRPCError(nullID, errCodeParseError, "invalid JSON"))
+		return
+	}
+	if len(items) == 0 {
+		s.writeJSON(w, req, makeRPCError(nullID, errCodeInvalidRequest, "empty JSON-RPC batch"))
+		return
+	}
+	if len(items) > s.cfg.MaxBatchSize {
+		s.writeJSON(w, req, makeRPCError(nullID, errCodeInvalidRequest, fmt.Sprintf("batch exceeds maximum size of %d", s.cfg.MaxBatchSize)))
+		return
+	}
+
+	responses := make([]rpcResponse, 0, len(items))
+	for _, rawItem := range items {
+		resp, hasResp := s.handleMessage(req, bytes.TrimSpace(rawItem), headerVersion, headerMethod, headerName)
+		if hasResp {
+			responses = append(responses, resp)
+		}
+	}
+	if len(responses) == 0 {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	s.writeJSON(w, req, responses)
+}
+
+func (s *server) handleMessage(req *http.Request, data []byte, headerVersion, headerMethod, headerName string) (rpcResponse, bool) {
+	if len(data) == 0 || data[0] != '{' {
+		return makeRPCError(nullID, errCodeInvalidRequest, "invalid JSON-RPC 2.0 request"), true
+	}
+
+	var rpcReq rpcRequest
+	if err := decodeSingleJSON(data, &rpcReq); err != nil {
+		return makeRPCError(nullID, errCodeParseError, "invalid JSON"), true
+	}
+
+	rawID, isNotification, idOK := validateRPCID(rpcReq.ID)
+	if !idOK {
+		return makeRPCError(nullID, errCodeInvalidRequest, "invalid JSON-RPC 2.0 id"), true
+	}
+
+	if rpcReq.JSONRPC != "2.0" || rpcReq.Method == "" {
+		return makeRPCError(rawID, errCodeInvalidRequest, "invalid JSON-RPC 2.0 request"), true
+	}
+
+	if headerMethod != "" && headerMethod != rpcReq.Method {
+		return makeRPCError(rawID, errCodeInvalidRequest, "Mcp-Method header does not match JSON-RPC method"), true
+	}
+
+	version, err := resolveVersion(headerVersion, rpcReq.Method, rpcReq.Params)
+	if err != nil {
+		if isNotification {
+			return rpcResponse{}, false
+		}
+		return makeRPCError(rawID, errCodeInvalidParams, err.Error()), true
+	}
+
+	scope := s.deriveCancelScope(req)
+
+	if isNotification {
+		if rpcReq.Method == "notifications/cancelled" {
+			var cp cancelParams
+			if err := json.Unmarshal(rpcReq.Params, &cp); err == nil {
+				if targetID, targetIsNotif, ok := validateRPCID(cp.RequestID); ok && !targetIsNotif {
+					s.cancels.cancel(scope, targetID)
+				}
+			}
+		}
+		return rpcResponse{}, false
+	}
+
+	switch rpcReq.Method {
+	case "server/discover":
+		return makeRPCResult(rawID, discoverResult{
+			ProtocolVersion:           ProtocolVersion20260728,
+			SupportedProtocolVersions: supportedProtocolVersions,
+			Capabilities: map[string]any{
+				"tools": map[string]any{},
+			},
+			ServerInfo: serverInfo{
+				Name:    s.cfg.Name,
+				Version: s.cfg.Version,
+			},
+			Meta: map[string]any{
+				"protocolVersion": ProtocolVersion20260728,
+				"capabilities": map[string]any{
+					"tools": map[string]any{},
+				},
+			},
+		}), true
+
+	case "initialize":
+		// Stateless 2026-07-28 revision removes initialize in favor of server/discover.
+		if version == ProtocolVersion20260728 {
+			return makeRPCError(rawID, errCodeMethodNotFound, "initialize is not used in MCP "+ProtocolVersion20260728+"; use server/discover"), true
+		}
+		return makeRPCResult(rawID, initializeResult{
+			ProtocolVersion: ProtocolVersion20250326,
+			Capabilities: map[string]any{
+				"tools": map[string]any{},
+			},
+			ServerInfo: serverInfo{
+				Name:    s.cfg.Name,
+				Version: s.cfg.Version,
+			},
+		}), true
+
+	case "ping":
+		// Stateless 2026-07-28 revision removes ping.
+		if version == ProtocolVersion20260728 {
+			return makeRPCError(rawID, errCodeMethodNotFound, "ping is not used in MCP "+ProtocolVersion20260728), true
+		}
+		return makeRPCResult(rawID, map[string]any{}), true
+
+	case "tools/list":
+		return makeRPCResult(rawID, listToolsResult{Tools: s.tools}), true
+
+	case "tools/call":
+		var params callToolParams
+		if err := json.Unmarshal(rpcReq.Params, &params); err != nil || params.Name == "" {
+			return makeRPCError(rawID, errCodeInvalidParams, "invalid tools/call params"), true
+		}
+		if headerName != "" && headerName != params.Name {
+			return makeRPCError(rawID, errCodeInvalidRequest, "Mcp-Name header does not match tool name"), true
+		}
+		entry, ok := s.toolMap[params.Name]
+		if !ok {
+			return makeRPCError(rawID, errCodeInvalidParams, "unknown tool: "+params.Name), true
+		}
+
+		// Track (scope, requestID) so notifications/cancelled or HTTP disconnect
+		// aborts only the caller's own in-flight execution.
+		callCtx, cleanup := s.cancels.track(req.Context(), scope, rawID)
+		defer cleanup()
+
+		if s.cfg.ToolAuthorizer != nil {
+			if err := s.cfg.ToolAuthorizer(callCtx, params.Name); err != nil {
+				return s.buildToolError(callCtx, rawID, params.Name, version, normalizeForbiddenError(err)), true
+			}
+		}
+
+		val, err := entry.invoker(callCtx, params.Arguments)
+		if err != nil {
+			return s.buildToolError(callCtx, rawID, params.Name, version, err), true
+		}
+
+		raw, err := json.Marshal(val)
+		if err != nil {
+			s.logger.ErrorContext(callCtx, "failed to marshal MCP tool result",
+				slog.String("tool", params.Name),
+				slog.Any("error", err),
+			)
+			res := callToolResult{
+				Content: []callToolContent{{Type: "text", Text: "failed to encode tool result"}},
+				IsError: true,
+			}
+			if version == ProtocolVersion20260728 {
+				res.ResultType = "error"
+			}
+			return makeRPCResult(rawID, res), true
+		}
+
+		res := callToolResult{
+			Content: []callToolContent{{Type: "text", Text: string(raw)}},
+			IsError: false,
+		}
+		if version == ProtocolVersion20260728 {
+			res.ResultType = "tool_result"
+		}
+		return makeRPCResult(rawID, res), true
+
+	default:
+		return makeRPCError(rawID, errCodeMethodNotFound, "method not found: "+rpcReq.Method), true
+	}
+}
+
+func resolveVersion(headerVersion, method string, rawParams json.RawMessage) (string, error) {
+	if len(rawParams) > 0 {
+		var ep envelopeParams
+		if err := json.Unmarshal(rawParams, &ep); err == nil && ep.Meta != nil && ep.Meta.ProtocolVersion != "" {
+			if !isSupportedVersion(ep.Meta.ProtocolVersion) {
+				return "", fmt.Errorf("unsupported protocolVersion %q", ep.Meta.ProtocolVersion)
+			}
+			return ep.Meta.ProtocolVersion, nil
+		}
+	}
+	if headerVersion != "" {
+		return headerVersion, nil
+	}
+	if method == "server/discover" {
+		return ProtocolVersion20260728, nil
+	}
+	return ProtocolVersion20250326, nil
+}
+
+func isSupportedVersion(v string) bool {
+	return v == ProtocolVersion20250326 || v == ProtocolVersion20260728
+}
+
+func (s *server) buildToolError(ctx context.Context, rawID json.RawMessage, toolName, version string, err error) rpcResponse {
+	resultType := ""
+	if version == ProtocolVersion20260728 {
+		resultType = "error"
+	}
+
+	var pe *response.ProblemError
+	if errors.As(err, &pe) {
+		if pe.Err != nil {
+			s.logger.ErrorContext(ctx, "MCP tool returned problem error",
+				slog.String("tool", toolName),
+				slog.Any("error", pe.Err),
+			)
+		}
+		raw, marshalErr := json.Marshal(pe.Problem)
+		text := pe.Problem.Detail
+		if marshalErr == nil {
+			text = string(raw)
+		}
+		return makeRPCResult(rawID, callToolResult{
+			ResultType: resultType,
+			Content:    []callToolContent{{Type: "text", Text: text}},
+			IsError:    true,
 		})
 	}
 
-	base.Post(cfg.Path, func(w http.ResponseWriter, req *http.Request) {
-		initIndex()
-
-		req.Body = http.MaxBytesReader(w, req.Body, cfg.MaxBodyBytes)
-		var rpcReq rpcRequest
-		if err := json.NewDecoder(req.Body).Decode(&rpcReq); err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				if writeErr := response.Error(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size"); writeErr != nil {
-					logger.ErrorContext(req.Context(), "failed to write MCP payload-too-large response", slog.Any("error", writeErr))
-				}
-				return
-			}
-			writeRPCError(logger, w, req, nil, errCodeParseError, "invalid JSON")
-			return
-		}
-
-		if rpcReq.JSONRPC != "2.0" || rpcReq.Method == "" {
-			writeRPCError(logger, w, req, parseID(rpcReq.ID), errCodeInvalidRequest, "invalid JSON-RPC 2.0 request")
-			return
-		}
-
-		// JSON-RPC notifications have no id (or null) and must not return a response body.
-		isNotification := len(rpcReq.ID) == 0 || string(rpcReq.ID) == "null"
-		if isNotification {
-			w.WriteHeader(http.StatusAccepted)
-			return
-		}
-
-		id := parseID(rpcReq.ID)
-		switch rpcReq.Method {
-		case "initialize":
-			writeRPCResult(logger, w, req, id, initializeResult{
-				ProtocolVersion: ProtocolVersion,
-				Capabilities: map[string]any{
-					"tools": map[string]any{},
-				},
-				ServerInfo: serverInfo{
-					Name:    cfg.Name,
-					Version: cfg.Version,
-				},
-			})
-
-		case "ping":
-			writeRPCResult(logger, w, req, id, map[string]any{})
-
-		case "tools/list":
-			writeRPCResult(logger, w, req, id, listToolsResult{Tools: tools})
-
-		case "tools/call":
-			var params callToolParams
-			if err := json.Unmarshal(rpcReq.Params, &params); err != nil || params.Name == "" {
-				writeRPCError(logger, w, req, id, errCodeInvalidParams, "invalid tools/call params")
-				return
-			}
-			entry, ok := toolMap[params.Name]
-			if !ok {
-				writeRPCError(logger, w, req, id, errCodeInvalidParams, "unknown tool: "+params.Name)
-				return
-			}
-
-			val, err := entry.invoker(req.Context(), params.Arguments)
-			if err != nil {
-				var pe *response.ProblemError
-				if errors.As(err, &pe) {
-					if pe.Err != nil {
-						logger.ErrorContext(req.Context(), "MCP tool returned problem error",
-							slog.String("tool", params.Name),
-							slog.Any("error", pe.Err),
-						)
-					}
-					raw, marshalErr := json.Marshal(pe.Problem)
-					text := pe.Problem.Detail
-					if marshalErr == nil {
-						text = string(raw)
-					}
-					writeRPCResult(logger, w, req, id, callToolResult{
-						Content: []callToolContent{{Type: "text", Text: text}},
-						IsError: true,
-					})
-					return
-				}
-
-				logger.ErrorContext(req.Context(), "MCP tool returned internal error",
-					slog.String("tool", params.Name),
-					slog.Any("error", err),
-				)
-				writeRPCResult(logger, w, req, id, callToolResult{
-					Content: []callToolContent{{Type: "text", Text: "an internal error occurred"}},
-					IsError: true,
-				})
-				return
-			}
-
-			raw, err := json.Marshal(val)
-			if err != nil {
-				logger.ErrorContext(req.Context(), "failed to marshal MCP tool result",
-					slog.String("tool", params.Name),
-					slog.Any("error", err),
-				)
-				writeRPCResult(logger, w, req, id, callToolResult{
-					Content: []callToolContent{{Type: "text", Text: "failed to encode tool result"}},
-					IsError: true,
-				})
-				return
-			}
-
-			writeRPCResult(logger, w, req, id, callToolResult{
-				Content: []callToolContent{{Type: "text", Text: string(raw)}},
-				IsError: false,
-			})
-
-		default:
-			writeRPCError(logger, w, req, id, errCodeMethodNotFound, "method not found: "+rpcReq.Method)
-		}
+	s.logger.ErrorContext(ctx, "MCP tool returned internal error",
+		slog.String("tool", toolName),
+		slog.Any("error", err),
+	)
+	return makeRPCResult(rawID, callToolResult{
+		ResultType: resultType,
+		Content:    []callToolContent{{Type: "text", Text: "an internal error occurred"}},
+		IsError:    true,
 	})
 }
 
-func parseID(raw json.RawMessage) any {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil
+func (s *server) deriveCancelScope(req *http.Request) string {
+	if s.cfg.CancelScope != nil {
+		return s.cfg.CancelScope(req.Context())
 	}
-	var id any
-	if err := json.Unmarshal(raw, &id); err != nil {
-		return nil
+	if auth := req.Header.Get("Authorization"); auth != "" {
+		sum := sha256.Sum256([]byte("auth:" + auth))
+		return hex.EncodeToString(sum[:])
 	}
-	return id
+	if sid := req.Header.Get("Mcp-Session-Id"); sid != "" {
+		sum := sha256.Sum256([]byte("sid:" + sid))
+		return hex.EncodeToString(sum[:])
+	}
+	return ""
 }
 
-func writeRPCResult(logger *slog.Logger, w http.ResponseWriter, req *http.Request, id, result any) {
-	if err := response.JSON(w, http.StatusOK, rpcResponse{
-		JSONRPC: "2.0",
-		ID:      id,
-		Result:  result,
-	}); err != nil {
-		logger.ErrorContext(req.Context(), "failed to write MCP RPC result", slog.Any("error", err))
+func (s *server) writeJSON(w http.ResponseWriter, req *http.Request, payload any) {
+	if err := response.JSON(w, http.StatusOK, payload); err != nil {
+		s.logger.ErrorContext(req.Context(), "failed to write MCP JSON response", slog.Any("error", err))
 	}
 }
 
-func writeRPCError(logger *slog.Logger, w http.ResponseWriter, req *http.Request, id any, code int, msg string) {
-	if err := response.JSON(w, http.StatusOK, rpcResponse{
-		JSONRPC: "2.0",
-		ID:      id,
-		Error: &rpcError{
-			Code:    code,
-			Message: msg,
-		},
-	}); err != nil {
-		logger.ErrorContext(req.Context(), "failed to write MCP RPC error", slog.Any("error", err))
+func validateOrigin(req *http.Request, allowed map[string]struct{}, requireOrigin bool) error {
+	origins := req.Header.Values("Origin")
+	if len(origins) == 0 {
+		if requireOrigin {
+			return response.NewProblemError(http.StatusForbidden, "ORIGIN_FORBIDDEN", "Origin header is required")
+		}
+		return nil
 	}
+	if len(origins) > 1 {
+		return response.NewProblemError(http.StatusForbidden, "ORIGIN_FORBIDDEN", "multiple Origin headers are not allowed")
+	}
+	norm, ok := normalizeOrigin(origins[0])
+	if !ok {
+		return response.NewProblemError(http.StatusForbidden, "ORIGIN_FORBIDDEN", "invalid Origin header")
+	}
+	if _, permitted := allowed[norm]; !permitted {
+		return response.NewProblemError(http.StatusForbidden, "ORIGIN_FORBIDDEN", "origin is not allowed")
+	}
+	return nil
+}
+
+func normalizeOrigin(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "*" {
+		return "", false
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", false
+	}
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), true
+}
+
+func normalizeForbiddenError(err error) error {
+	var pe *response.ProblemError
+	if errors.As(err, &pe) {
+		return err
+	}
+	return response.WrapProblemError(http.StatusForbidden, "FORBIDDEN", "access denied", err)
 }

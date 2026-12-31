@@ -40,6 +40,12 @@ func (w *statusWriter) WriteHeader(code int) {
 	if w.wroteHeader {
 		return
 	}
+	// Pass through interim HTTP 1xx informational responses (except 101 Switching
+	// Protocols) without latching the final response status code.
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
 	w.status = code
 	w.wroteHeader = true
 	w.ResponseWriter.WriteHeader(code)

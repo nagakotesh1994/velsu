@@ -250,3 +250,26 @@ func TestDuplicateStructNamesDeduplicated(t *testing.T) {
 		t.Fatalf("expected distinct schema refs for distinct Payload types, both got %q", s1.Ref)
 	}
 }
+
+func TestOpenAPIFreezesRouterOnFirstRequest(t *testing.T) {
+	r := router.New()
+	Register(r, Config{Title: "Frozen API"})
+	router.HandleTyped(r, "GET /items", func(ctx context.Context, _ router.Empty) (router.Empty, error) {
+		return router.Empty{}, nil
+	})
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, DefaultSpecPath, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got status %d, want 200", rec.Code)
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected panic when registering route after OpenAPI froze router")
+		}
+	}()
+	router.HandleTyped(r, "GET /late", func(ctx context.Context, _ router.Empty) (router.Empty, error) {
+		return router.Empty{}, nil
+	})
+}

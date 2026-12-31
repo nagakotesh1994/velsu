@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 type nonFlushingWriter struct {
@@ -93,5 +94,34 @@ func TestStreamSSE(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "event: done\ndata: ok\n\n") {
 		t.Fatalf("unexpected stream output: %q", rec.Body.String())
+	}
+}
+
+type deadlineWriter struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (d *deadlineWriter) SetWriteDeadline(t time.Time) error {
+	d.deadlines = append(d.deadlines, t)
+	return nil
+}
+
+func TestSSEClearsWriteDeadline(t *testing.T) {
+	dw := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+	sse, err := NewSSE(dw)
+	if err != nil {
+		t.Fatalf("NewSSE: %v", err)
+	}
+	if len(dw.deadlines) != 1 || !dw.deadlines[0].IsZero() {
+		t.Fatalf("expected NewSSE to clear write deadline with zero time, got %v", dw.deadlines)
+	}
+
+	custom := time.Now().Add(5 * time.Second)
+	if err := sse.SetWriteDeadline(custom); err != nil {
+		t.Fatalf("SetWriteDeadline: %v", err)
+	}
+	if len(dw.deadlines) != 2 || !dw.deadlines[1].Equal(custom) {
+		t.Fatalf("expected custom deadline %v, got %v", custom, dw.deadlines)
 	}
 }

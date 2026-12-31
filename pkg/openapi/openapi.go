@@ -238,6 +238,7 @@ func Register(r router.Registrar, cfg Config) {
 
 	base.Get(cfg.SpecPath, func(w http.ResponseWriter, req *http.Request) {
 		once.Do(func() {
+			base.Freeze()
 			doc := Build(base, cfg)
 			payload, buildErr = json.MarshalIndent(doc, "", "  ")
 		})
@@ -366,7 +367,9 @@ func DocsHandler(specURL, title string) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(body)
+		if _, err := w.Write(body); err != nil {
+			slog.Default().ErrorContext(req.Context(), "failed to write OpenAPI docs HTML", slog.Any("error", err))
+		}
 	}
 }
 

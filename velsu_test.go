@@ -146,3 +146,26 @@ func TestAppGracefulShutdown(t *testing.T) {
 		t.Fatal("Serve did not shut down promptly after context cancellation")
 	}
 }
+
+func TestWithWriteTimeoutZeroAndFreeze(t *testing.T) {
+	app := velsu.New(velsu.WithWriteTimeout(0))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- app.Serve(ctx, ln)
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	if !app.IsFrozen() {
+		cancel()
+		t.Fatal("expected App.Serve to freeze router")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+}

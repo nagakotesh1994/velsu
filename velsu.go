@@ -30,6 +30,8 @@ type (
 	Registrar = router.Registrar
 	// RouteInfo describes a registered route.
 	RouteInfo = router.RouteInfo
+	// Authorizer enforces transport-independent access policy for both REST and MCP.
+	Authorizer = router.Authorizer
 	// Middleware wraps an http.Handler with cross-cutting behavior.
 	Middleware = middleware.Middleware
 	// Empty marks a typed handler request or response with no JSON body.
@@ -49,6 +51,7 @@ var (
 	WithDescription           = router.WithDescription
 	WithTags                  = router.WithTags
 	WithOperationID           = router.WithOperationID
+	WithAuthorizer            = router.WithAuthorizer
 	WithMCPTool               = router.WithMCPTool
 )
 
@@ -120,6 +123,17 @@ func WithServerConfig(sc ServerConfig) Option {
 	}
 }
 
+// WithWriteTimeout sets the HTTP server WriteTimeout explicitly.
+// Passing 0 disables the server-wide write timeout (useful for long-lived SSE
+// or streaming servers). Negative values are ignored.
+func WithWriteTimeout(d time.Duration) Option {
+	return func(c *config) {
+		if d >= 0 {
+			c.server.WriteTimeout = d
+		}
+	}
+}
+
 // App is the top-level Velsu application container combining a root Router with
 // net/http server lifecycle and graceful shutdown management.
 type App struct {
@@ -168,8 +182,10 @@ func (a *App) Run(ctx context.Context, addr string) error {
 }
 
 // Serve serves HTTP requests on ln until ctx is canceled or the server encounters an error.
-// When ctx is canceled, Serve gracefully drains in-flight requests within ShutdownTimeout.
+// It freezes route registration before accepting connections and gracefully drains
+// in-flight requests within ShutdownTimeout when ctx is canceled.
 func (a *App) Serve(ctx context.Context, ln net.Listener) error {
+	a.Freeze()
 	srv := &http.Server{
 		Handler:           a,
 		ReadHeaderTimeout: a.server.ReadHeaderTimeout,

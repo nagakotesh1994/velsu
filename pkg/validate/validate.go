@@ -4,10 +4,12 @@ package validate
 
 import (
 	"fmt"
+	"math"
 	"net/mail"
 	"net/url"
 	"reflect"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -18,7 +20,8 @@ import (
 // FieldError describes a single validation failure.
 type FieldError = response.FieldError
 
-// Validate checks v against its `validate` struct tags.
+// Validate checks v against its `validate` struct tags, recursively traversing
+// structs, pointers, slices, arrays, and maps.
 // It returns nil when valid, or an RFC 9457 *response.ProblemError with HTTP 422
 // and structured per-field errors when invalid.
 func Validate(v any) error {
@@ -29,8 +32,9 @@ func Validate(v any) error {
 	return response.NewValidationError(errs)
 }
 
-// Struct validates a struct (or pointer to struct) and returns all collected
-// field errors. Non-struct inputs produce no errors.
+// Struct validates v (struct, pointer, slice, array, or map) and returns all
+// collected field errors. A typed nil pointer at the root is reported as a
+// required error when passed directly.
 func Struct(v any) []FieldError {
 	if v == nil {
 		return nil
@@ -38,8 +42,186 @@ func Struct(v any) []FieldError {
 	rv := reflect.ValueOf(v)
 	visited := make(map[uintptr]bool)
 	var errs []FieldError
-	validateValue(rv, "", visited, &errs)
+	validateRoot(rv, visited, &errs)
 	return errs
+}
+
+// CompileType validates that all `validate` struct tags reachable from t are
+// well-formed and compatible with their field types. It returns an error on the
+// first incompatible, unknown, or malformed rule instead of silently ignoring it.
+func CompileType(t reflect.Type) error {
+	if t == nil {
+		return nil
+	}
+	visited := make(map[reflect.Type]bool)
+	return compileTypeRecursive(t, "", visited)
+}
+
+func compileTypeRecursive(t reflect.Type, path string, visited map[reflect.Type]bool) error {
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+
+	switch t.Kind() {
+	case reflect.Slice, reflect.Array, reflect.Map:
+		return compileTypeRecursive(t.Elem(), path, visited)
+	case reflect.Struct:
+		if visited[t] {
+			return nil
+		}
+		visited[t] = true
+		defer delete(visited, t)
+
+		for i := 0; i < t.NumField(); i++ {
+			field := t.Field(i)
+			if !field.IsExported() {
+				continue
+			}
+			jsonName, hasJSONName, skip := parseJSONTag(field.Tag.Get("json"))
+			if skip {
+				continue
+			}
+			name := field.Name
+			if jsonName != "" {
+				name = jsonName
+			}
+			fieldPath := name
+			if path != "" {
+				fieldPath = path + "." + name
+			}
+			if field.Anonymous && !hasJSONName {
+				fieldPath = path
+			}
+
+			if tag := field.Tag.Get("validate"); tag != "" {
+				if err := CheckTagCompatibility(field.Type, tag); err != nil {
+					label := fieldPath
+					if label == "" {
+						label = field.Name
+					}
+					return fmt.Errorf("validate: field %s: %w", label, err)
+				}
+			}
+
+			if err := compileTypeRecursive(field.Type, fieldPath, visited); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// CheckTagCompatibility verifies that every rule in tag is known, well-formed,
+// and supported for fieldType.
+func CheckTagCompatibility(fieldType reflect.Type, tag string) error {
+	ft := fieldType
+	for ft.Kind() == reflect.Ptr {
+		ft = ft.Elem()
+	}
+	kind := ft.Kind()
+
+	for _, raw := range strings.Split(tag, ",") {
+		rule := strings.TrimSpace(raw)
+		if rule == "" {
+			continue
+		}
+		name, param, _ := strings.Cut(rule, "=")
+		switch name {
+		case "omitempty", "required":
+			// Valid on all field types.
+		case "min", "max":
+			if err := checkMinMaxCompat(kind, name, param); err != nil {
+				return err
+			}
+		case "oneof":
+			if err := checkOneOfCompat(kind, param); err != nil {
+				return err
+			}
+		case "email", "url":
+			if kind != reflect.String {
+				return fmt.Errorf("rule %q is only supported on string fields, got %s", name, kind)
+			}
+		default:
+			return fmt.Errorf("unknown validation rule %q", name)
+		}
+	}
+	return nil
+}
+
+func checkMinMaxCompat(kind reflect.Kind, rule, param string) error {
+	switch kind {
+	case reflect.String, reflect.Slice, reflect.Array, reflect.Map:
+		n, err := strconv.ParseInt(param, 10, 64)
+		if err != nil || n < 0 {
+			return fmt.Errorf("rule %q on %s requires a non-negative integer parameter, got %q", rule, kind, param)
+		}
+		return nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if _, err := strconv.ParseInt(param, 10, 64); err != nil {
+			return fmt.Errorf("rule %q on %s requires an int64 parameter, got %q", rule, kind, param)
+		}
+		return nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		if _, err := strconv.ParseUint(param, 10, 64); err != nil {
+			return fmt.Errorf("rule %q on %s requires a uint64 parameter, got %q", rule, kind, param)
+		}
+		return nil
+	case reflect.Float32, reflect.Float64:
+		v, err := strconv.ParseFloat(param, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("rule %q on %s requires a finite float parameter, got %q", rule, kind, param)
+		}
+		return nil
+	default:
+		return fmt.Errorf("rule %q is not supported on %s fields", rule, kind)
+	}
+}
+
+func checkOneOfCompat(kind reflect.Kind, param string) error {
+	allowed := strings.Fields(param)
+	if len(allowed) == 0 {
+		return fmt.Errorf("rule \"oneof\" requires at least one allowed value")
+	}
+	switch kind {
+	case reflect.String:
+		return nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		for _, a := range allowed {
+			if _, err := strconv.ParseInt(a, 10, 64); err != nil {
+				return fmt.Errorf("rule \"oneof\" value %q is not a valid %s", a, kind)
+			}
+		}
+		return nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		for _, a := range allowed {
+			if _, err := strconv.ParseUint(a, 10, 64); err != nil {
+				return fmt.Errorf("rule \"oneof\" value %q is not a valid %s", a, kind)
+			}
+		}
+		return nil
+	case reflect.Float32, reflect.Float64:
+		for _, a := range allowed {
+			v, err := strconv.ParseFloat(a, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return fmt.Errorf("rule \"oneof\" value %q is not a valid %s", a, kind)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("rule \"oneof\" is not supported on %s fields", kind)
+	}
+}
+
+func validateRoot(rv reflect.Value, visited map[uintptr]bool, errs *[]FieldError) {
+	if rv.Kind() == reflect.Ptr && rv.IsNil() {
+		*errs = append(*errs, FieldError{
+			Field:   "$",
+			Rule:    "required",
+			Message: "request body must not be nil",
+		})
+		return
+	}
+	validateValue(rv, "", visited, errs)
 }
 
 func validateValue(rv reflect.Value, prefix string, visited map[uintptr]bool, errs *[]FieldError) {
@@ -58,7 +240,44 @@ func validateValue(rv reflect.Value, prefix string, visited map[uintptr]bool, er
 		rv = rv.Elem()
 	}
 
-	if rv.Kind() != reflect.Struct {
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Array:
+		for idx := 0; idx < rv.Len(); idx++ {
+			elemPath := fmt.Sprintf("%s[%d]", prefix, idx)
+			validateValue(rv.Index(idx), elemPath, visited, errs)
+		}
+		return
+	case reflect.Map:
+		if rv.IsNil() {
+			return
+		}
+		// Sort formatted keys for deterministic validation error ordering.
+		type mapEntry struct {
+			label string
+			val   reflect.Value
+		}
+		entries := make([]mapEntry, 0, rv.Len())
+		iter := rv.MapRange()
+		for iter.Next() {
+			entries = append(entries, mapEntry{
+				label: fmt.Sprintf("%v", iter.Key().Interface()),
+				val:   iter.Value(),
+			})
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			return entries[i].label < entries[j].label
+		})
+		for _, entry := range entries {
+			elemPath := fmt.Sprintf("%s[%s]", prefix, entry.label)
+			if prefix == "" {
+				elemPath = entry.label
+			}
+			validateValue(entry.val, elemPath, visited, errs)
+		}
+		return
+	case reflect.Struct:
+		// Handled below.
+	default:
 		return
 	}
 
@@ -103,21 +322,13 @@ func validateValue(rv reflect.Value, prefix string, visited map[uintptr]bool, er
 			}
 		}
 
-		// Recurse into nested structs and slices/arrays of structs.
+		// Recurse into nested structs, pointers, interfaces, slices, arrays, and maps.
 		switch fv.Kind() {
-		case reflect.Struct:
+		case reflect.Struct, reflect.Slice, reflect.Array, reflect.Map:
 			validateValue(fv, path, visited, errs)
 		case reflect.Ptr, reflect.Interface:
 			if !fv.IsNil() {
-				elem := fv.Elem()
-				if elem.Kind() == reflect.Struct || elem.Kind() == reflect.Ptr || elem.Kind() == reflect.Slice || elem.Kind() == reflect.Array {
-					validateValue(fv, path, visited, errs)
-				}
-			}
-		case reflect.Slice, reflect.Array:
-			for idx := 0; idx < fv.Len(); idx++ {
-				elemPath := fmt.Sprintf("%s[%d]", path, idx)
-				validateValue(fv.Index(idx), elemPath, visited, errs)
+				validateValue(fv, path, visited, errs)
 			}
 		}
 	}
@@ -175,25 +386,21 @@ func checkMinMax(fv reflect.Value, path, rule, param string, errs *[]FieldError)
 		return
 	}
 
-	bound, err := strconv.ParseFloat(param, 64)
-	if err != nil {
-		*errs = append(*errs, FieldError{
-			Field:   path,
-			Rule:    rule,
-			Message: fmt.Sprintf("invalid %s parameter %q", rule, param),
-		})
-		return
+	isMin := rule == "min"
+	op := "at least"
+	if !isMin {
+		op = "at most"
 	}
 
-	isMin := rule == "min"
 	switch v.Kind() {
 	case reflect.String:
-		n := float64(utf8.RuneCountInString(v.String()))
+		bound, err := strconv.ParseInt(param, 10, 64)
+		if err != nil || bound < 0 {
+			*errs = append(*errs, FieldError{Field: path, Rule: rule, Message: fmt.Sprintf("invalid %s parameter %q", rule, param)})
+			return
+		}
+		n := int64(utf8.RuneCountInString(v.String()))
 		if (isMin && n < bound) || (!isMin && n > bound) {
-			op := "at least"
-			if !isMin {
-				op = "at most"
-			}
 			*errs = append(*errs, FieldError{
 				Field:   path,
 				Rule:    rule,
@@ -201,12 +408,13 @@ func checkMinMax(fv reflect.Value, path, rule, param string, errs *[]FieldError)
 			})
 		}
 	case reflect.Slice, reflect.Array, reflect.Map:
-		n := float64(v.Len())
+		bound, err := strconv.ParseInt(param, 10, 64)
+		if err != nil || bound < 0 {
+			*errs = append(*errs, FieldError{Field: path, Rule: rule, Message: fmt.Sprintf("invalid %s parameter %q", rule, param)})
+			return
+		}
+		n := int64(v.Len())
 		if (isMin && n < bound) || (!isMin && n > bound) {
-			op := "at least"
-			if !isMin {
-				op = "at most"
-			}
 			*errs = append(*errs, FieldError{
 				Field:   path,
 				Rule:    rule,
@@ -214,12 +422,13 @@ func checkMinMax(fv reflect.Value, path, rule, param string, errs *[]FieldError)
 			})
 		}
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		n := float64(v.Int())
+		bound, err := strconv.ParseInt(param, 10, 64)
+		if err != nil {
+			*errs = append(*errs, FieldError{Field: path, Rule: rule, Message: fmt.Sprintf("invalid %s parameter %q", rule, param)})
+			return
+		}
+		n := v.Int()
 		if (isMin && n < bound) || (!isMin && n > bound) {
-			op := "at least"
-			if !isMin {
-				op = "at most"
-			}
 			*errs = append(*errs, FieldError{
 				Field:   path,
 				Rule:    rule,
@@ -227,12 +436,13 @@ func checkMinMax(fv reflect.Value, path, rule, param string, errs *[]FieldError)
 			})
 		}
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		n := float64(v.Uint())
+		bound, err := strconv.ParseUint(param, 10, 64)
+		if err != nil {
+			*errs = append(*errs, FieldError{Field: path, Rule: rule, Message: fmt.Sprintf("invalid %s parameter %q", rule, param)})
+			return
+		}
+		n := v.Uint()
 		if (isMin && n < bound) || (!isMin && n > bound) {
-			op := "at least"
-			if !isMin {
-				op = "at most"
-			}
 			*errs = append(*errs, FieldError{
 				Field:   path,
 				Rule:    rule,
@@ -240,18 +450,25 @@ func checkMinMax(fv reflect.Value, path, rule, param string, errs *[]FieldError)
 			})
 		}
 	case reflect.Float32, reflect.Float64:
+		bound, err := strconv.ParseFloat(param, 64)
+		if err != nil || math.IsNaN(bound) || math.IsInf(bound, 0) {
+			*errs = append(*errs, FieldError{Field: path, Rule: rule, Message: fmt.Sprintf("invalid %s parameter %q", rule, param)})
+			return
+		}
 		n := v.Float()
 		if (isMin && n < bound) || (!isMin && n > bound) {
-			op := "at least"
-			if !isMin {
-				op = "at most"
-			}
 			*errs = append(*errs, FieldError{
 				Field:   path,
 				Rule:    rule,
 				Message: fmt.Sprintf("%s must be %s %s", path, op, param),
 			})
 		}
+	default:
+		*errs = append(*errs, FieldError{
+			Field:   path,
+			Rule:    rule,
+			Message: fmt.Sprintf("rule %q is not supported on %s fields", rule, v.Kind()),
+		})
 	}
 }
 
@@ -282,6 +499,11 @@ func checkOneOf(fv reflect.Value, path, param string, errs *[]FieldError) {
 	case reflect.Float32, reflect.Float64:
 		got = strconv.FormatFloat(v.Float(), 'f', -1, 64)
 	default:
+		*errs = append(*errs, FieldError{
+			Field:   path,
+			Rule:    "oneof",
+			Message: fmt.Sprintf("rule \"oneof\" is not supported on %s fields", v.Kind()),
+		})
 		return
 	}
 
@@ -296,7 +518,15 @@ func checkOneOf(fv reflect.Value, path, param string, errs *[]FieldError) {
 
 func checkEmail(fv reflect.Value, path string, errs *[]FieldError) {
 	v, ok := deref(fv)
-	if !ok || v.Kind() != reflect.String {
+	if !ok {
+		return
+	}
+	if v.Kind() != reflect.String {
+		*errs = append(*errs, FieldError{
+			Field:   path,
+			Rule:    "email",
+			Message: fmt.Sprintf("rule \"email\" is only supported on string fields, got %s", v.Kind()),
+		})
 		return
 	}
 	s := v.String()
@@ -326,7 +556,15 @@ func isValidEmail(s string) bool {
 
 func checkURL(fv reflect.Value, path string, errs *[]FieldError) {
 	v, ok := deref(fv)
-	if !ok || v.Kind() != reflect.String {
+	if !ok {
+		return
+	}
+	if v.Kind() != reflect.String {
+		*errs = append(*errs, FieldError{
+			Field:   path,
+			Rule:    "url",
+			Message: fmt.Sprintf("rule \"url\" is only supported on string fields, got %s", v.Kind()),
+		})
 		return
 	}
 	s := v.String()

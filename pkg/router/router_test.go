@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -445,5 +446,149 @@ func TestHandleTypedValidationAndMetadata(t *testing.T) {
 				t.Fatal("Routes() must defensively copy Tags")
 			}
 		}
+	})
+}
+
+func TestRouterPanicLeavesMutexUnlocked(t *testing.T) {
+	r := New()
+	r.Get("/dup", func(w http.ResponseWriter, req *http.Request) {})
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic on duplicate route registration")
+			}
+		}()
+		r.Get("/dup", func(w http.ResponseWriter, req *http.Request) {})
+	}()
+
+	// Must not deadlock after recovered panic.
+	if got := len(r.Routes()); got != 1 {
+		t.Fatalf("got %d routes, want 1", got)
+	}
+	r.Get("/after", func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/after", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got status %d, want 200", rec.Code)
+	}
+}
+
+func TestRouterFreezePreventsLateMutation(t *testing.T) {
+	r := New()
+	r.Get("/ok", func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/ok", nil))
+	if !r.IsFrozen() {
+		t.Fatal("expected router to be frozen after ServeHTTP")
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected panic when registering route after Freeze")
+		}
+	}()
+	r.Get("/late", func(w http.ResponseWriter, req *http.Request) {})
+}
+
+func TestHandleTypedCollectionsNullAndEncodeError(t *testing.T) {
+	type Item struct {
+		Name string `json:"name" validate:"required,min=2"`
+	}
+
+	r := New()
+	HandleTyped(r, "POST /ptr", func(ctx context.Context, req *Item) (Empty, error) {
+		return Empty{}, nil
+	})
+	HandleTyped(r, "POST /slice", func(ctx context.Context, req []Item) (Empty, error) {
+		return Empty{}, nil
+	})
+	HandleTyped(r, "POST /map", func(ctx context.Context, req map[string]Item) (Empty, error) {
+		return Empty{}, nil
+	})
+	HandleTyped(r, "GET /bad-encode", func(ctx context.Context, _ Empty) (map[string]float64, error) {
+		return map[string]float64{"x": math.NaN()}, nil
+	})
+
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		body       string
+		wantStatus int
+	}{
+		{name: "null pointer body rejected", method: http.MethodPost, path: "/ptr", body: `null`, wantStatus: http.StatusBadRequest},
+		{name: "invalid pointer body returns 422", method: http.MethodPost, path: "/ptr", body: `{"name":"x"}`, wantStatus: http.StatusUnprocessableEntity},
+		{name: "invalid root slice returns 422", method: http.MethodPost, path: "/slice", body: `[{"name":"x"}]`, wantStatus: http.StatusUnprocessableEntity},
+		{name: "null root slice rejected", method: http.MethodPost, path: "/slice", body: `null`, wantStatus: http.StatusBadRequest},
+		{name: "invalid root map returns 422", method: http.MethodPost, path: "/map", body: `{"a":{"name":"x"}}`, wantStatus: http.StatusUnprocessableEntity},
+		{name: "encode failure returns 500 problem", method: http.MethodGet, path: "/bad-encode", wantStatus: http.StatusInternalServerError},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var body io.Reader
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
+			}
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, body))
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("got status %d (body=%s), want %d", rec.Code, rec.Body.String(), tc.wantStatus)
+			}
+			if tc.wantStatus == http.StatusInternalServerError {
+				if !strings.Contains(rec.Header().Get("Content-Type"), "application/problem+json") {
+					t.Fatalf("expected RFC 9457 content type, got %q", rec.Header().Get("Content-Type"))
+				}
+			}
+		})
+	}
+}
+
+func TestHandleTypedRejectsIncompatibleTagsAndUnsafeMCP(t *testing.T) {
+	t.Run("incompatible tag panics at registration", func(t *testing.T) {
+		type badReq struct {
+			Age int `json:"age" validate:"email"`
+		}
+		r := New()
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic for incompatible validation tag")
+			}
+		}()
+		HandleTyped(r, "POST /bad", func(ctx context.Context, req badReq) (Empty, error) {
+			return Empty{}, nil
+		})
+	})
+
+	t.Run("MCP tool inside group with raw HTTP middleware panics", func(t *testing.T) {
+		r := New()
+		admin := r.Group("/admin", func(next http.Handler) http.Handler { return next })
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic when exposing MCP tool on group with raw HTTP middleware")
+			}
+		}()
+		HandleTyped(admin, "POST /wipe", func(ctx context.Context, _ Empty) (Empty, error) {
+			return Empty{}, nil
+		}, WithMCPTool("wipe", "wipe"))
+	})
+
+	t.Run("duplicate MCP tool name panics at registration", func(t *testing.T) {
+		r := New()
+		HandleTyped(r, "POST /one", func(ctx context.Context, _ Empty) (Empty, error) {
+			return Empty{}, nil
+		}, WithMCPTool("dup_tool", "one"))
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic for duplicate MCP tool name")
+			}
+		}()
+		HandleTyped(r, "POST /two", func(ctx context.Context, _ Empty) (Empty, error) {
+			return Empty{}, nil
+		}, WithMCPTool("dup_tool", "two"))
 	})
 }

@@ -6,6 +6,7 @@ package telemetry
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -111,9 +112,10 @@ func (c *Collector) Middleware() middleware.Middleware {
 			defer c.inFlight.Add(-1)
 
 			ctx := r.Context()
+			method := normalizeMethod(r.Method)
 			initialRoute := normalizeRoute(r)
 			for _, h := range c.hooks {
-				ctx = h.OnRequestStart(ctx, r.Method, initialRoute)
+				ctx = h.OnRequestStart(ctx, method, initialRoute)
 			}
 
 			sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
@@ -125,10 +127,10 @@ func (c *Collector) Middleware() middleware.Middleware {
 			dur := time.Since(start)
 			route := normalizeRoute(req)
 
-			c.record(r.Method, route, sw.status, sw.bytes, dur)
+			c.record(method, route, sw.status, sw.bytes, dur)
 
 			info := RequestInfo{
-				Method:   r.Method,
+				Method:   method,
 				Route:    route,
 				Status:   sw.status,
 				Bytes:    sw.bytes,
@@ -281,7 +283,26 @@ func (c *Collector) MetricsHandler() http.HandlerFunc {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(body)
+		if _, err := w.Write(body); err != nil {
+			slog.Default().ErrorContext(r.Context(), "failed to write telemetry metrics response", slog.Any("error", err))
+		}
+	}
+}
+
+func normalizeMethod(method string) string {
+	switch method {
+	case http.MethodGet,
+		http.MethodHead,
+		http.MethodPost,
+		http.MethodPut,
+		http.MethodPatch,
+		http.MethodDelete,
+		http.MethodConnect,
+		http.MethodOptions,
+		http.MethodTrace:
+		return method
+	default:
+		return "OTHER"
 	}
 }
 
@@ -311,6 +332,12 @@ type statusWriter struct {
 
 func (w *statusWriter) WriteHeader(code int) {
 	if w.wroteHeader {
+		return
+	}
+	// Pass through interim HTTP 1xx informational responses (except 101 Switching
+	// Protocols) without latching the final response status code.
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(code)
 		return
 	}
 	w.status = code

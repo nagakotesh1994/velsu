@@ -161,6 +161,50 @@ func TestStatusWriterUnwrap(t *testing.T) {
 	}
 }
 
+type informationalRecorder struct {
+	header  http.Header
+	codes   []int
+	written []byte
+}
+
+func (r *informationalRecorder) Header() http.Header { return r.header }
+func (r *informationalRecorder) WriteHeader(code int) {
+	r.codes = append(r.codes, code)
+}
+func (r *informationalRecorder) Write(p []byte) (int, error) {
+	r.written = append(r.written, p...)
+	return len(p), nil
+}
+
+func TestStatusWriterInformational1xx(t *testing.T) {
+	rec := &informationalRecorder{header: make(http.Header)}
+	sw := newStatusWriter(rec)
+
+	sw.WriteHeader(http.StatusContinue)
+	sw.WriteHeader(http.StatusEarlyHints)
+	if sw.wroteHeader {
+		t.Fatal("interim 1xx responses must not latch wroteHeader")
+	}
+
+	sw.WriteHeader(http.StatusCreated)
+	sw.WriteHeader(http.StatusTeapot) // ignored after final status
+	if !sw.wroteHeader || sw.status != http.StatusCreated {
+		t.Fatalf("got wroteHeader=%v status=%d, want true/201", sw.wroteHeader, sw.status)
+	}
+	wantCodes := []int{http.StatusContinue, http.StatusEarlyHints, http.StatusCreated}
+	if !slices.Equal(rec.codes, wantCodes) {
+		t.Fatalf("got codes %v, want %v", rec.codes, wantCodes)
+	}
+
+	// 101 Switching Protocols IS a final status.
+	rec101 := &informationalRecorder{header: make(http.Header)}
+	sw101 := newStatusWriter(rec101)
+	sw101.WriteHeader(http.StatusSwitchingProtocols)
+	if !sw101.wroteHeader || sw101.status != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101 to latch final status, got wroteHeader=%v status=%d", sw101.wroteHeader, sw101.status)
+	}
+}
+
 func TestRecover(t *testing.T) {
 	t.Run("catches panic and writes RFC 7807 500", func(t *testing.T) {
 		var buf bytes.Buffer

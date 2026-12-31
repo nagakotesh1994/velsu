@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -119,5 +120,47 @@ func TestCollectorConcurrent(t *testing.T) {
 
 	if got := collector.Snapshot().TotalRequests; got != 64 {
 		t.Fatalf("got TotalRequests=%d, want 64", got)
+	}
+}
+
+func TestCollectorMethodCardinalityBounded(t *testing.T) {
+	collector := New()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/any", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	h := collector.Middleware()(mux)
+
+	for i := 0; i < 50; i++ {
+		method := fmt.Sprintf("CUSTOM_%d", i)
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(method, "/any", nil))
+	}
+
+	snap := collector.Snapshot()
+	if snap.TotalRequests != 50 {
+		t.Fatalf("got TotalRequests=%d, want 50", snap.TotalRequests)
+	}
+	if len(snap.ByRoute) != 1 {
+		t.Fatalf("expected all 50 custom methods collapsed into 1 OTHER entry, got %d: %+v", len(snap.ByRoute), snap.ByRoute)
+	}
+	if snap.ByRoute[0].Method != "OTHER" || snap.ByRoute[0].Requests != 50 {
+		t.Fatalf("unexpected OTHER metric entry: %+v", snap.ByRoute[0])
+	}
+}
+
+func TestCollectorInformational1xxNotLatched(t *testing.T) {
+	collector := New()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /hints", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("ok"))
+	})
+	h := collector.Middleware()(mux)
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/hints", nil))
+
+	snap := collector.Snapshot()
+	if len(snap.ByRoute) != 1 || snap.ByRoute[0].Status2xx != 1 {
+		t.Fatalf("expected 103 interim header not to prevent recording 201 2xx, got %+v", snap.ByRoute)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
+	"slices"
 
 	"github.com/nagakotesh1994/velsu/pkg/response"
 	"github.com/nagakotesh1994/velsu/pkg/validate"
@@ -34,6 +35,7 @@ type handlerConfig struct {
 	mcpEnabled            bool
 	mcpName               string
 	mcpDescription        string
+	authorizers           []Authorizer
 }
 
 // HandlerOption customizes a typed handler registered via HandleTyped.
@@ -90,9 +92,25 @@ func WithOperationID(id string) HandlerOption {
 	}
 }
 
+// WithAuthorizer attaches transport-independent Authorizer policies to this
+// typed route. They run identically on both REST and MCP invocations.
+func WithAuthorizer(authz ...Authorizer) HandlerOption {
+	return func(cfg *handlerConfig) {
+		for _, fn := range authz {
+			if fn != nil {
+				cfg.authorizers = append(cfg.authorizers, fn)
+			}
+		}
+	}
+}
+
 // WithMCPTool exposes this typed route as an MCP tool when pkg/mcp is registered.
-// The tool reuses the route's Req/Res types, JSON decoding options, validation,
-// and handler function.
+// The tool reuses the route's Authorizers, Req/Res types, JSON decoding options,
+// validation, and handler function.
+//
+// For security, registering an MCP tool on a non-root route group that has raw
+// HTTP middleware panics because opaque HTTP middleware cannot execute over MCP.
+// Express shared access policies via group.Authorize(...) or WithAuthorizer(...).
 func WithMCPTool(name, description string) HandlerOption {
 	return func(cfg *handlerConfig) {
 		cfg.mcpEnabled = true
@@ -103,7 +121,8 @@ func WithMCPTool(name, description string) HandlerOption {
 
 // HandleTyped registers a strongly typed JSON handler on r for pattern.
 // When Req is Empty, request body decoding and validation are skipped.
-// Otherwise Req is decoded from JSON and validated via pkg/validate unless WithSkipValidation is set.
+// Otherwise Req types and `validate` tags are verified at registration time,
+// and decoded payloads are validated via pkg/validate unless WithSkipValidation is set.
 // When Res is Empty and WithStatus is not specified, 204 No Content is returned.
 func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, Res], opts ...HandlerOption) {
 	if r == nil {
@@ -125,6 +144,31 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 	resType := reflect.TypeOf((*Res)(nil)).Elem()
 	reqIsEmpty := reqType == emptyType
 	resIsEmpty := resType == emptyType
+
+	if !reqIsEmpty {
+		if err := validateSupportedRequestType(reqType); err != nil {
+			panic("router: " + pattern + ": " + err.Error())
+		}
+		if !cfg.skipValidation {
+			if err := validate.CompileType(reqType); err != nil {
+				panic("router: " + pattern + ": " + err.Error())
+			}
+		}
+	}
+
+	base.mu.RLock()
+	hasGroupHTTPMW := !base.isRoot && len(base.middlewares) > 0
+	var combinedAuthz []Authorizer
+	if len(base.authorizers) > 0 || len(cfg.authorizers) > 0 {
+		combinedAuthz = make([]Authorizer, 0, len(base.authorizers)+len(cfg.authorizers))
+		combinedAuthz = append(combinedAuthz, slices.Clone(base.authorizers)...)
+		combinedAuthz = append(combinedAuthz, cfg.authorizers...)
+	}
+	base.mu.RUnlock()
+
+	if cfg.mcpEnabled && hasGroupHTTPMW {
+		panic("router: cannot expose MCP tool on route " + pattern + " inside a group with raw HTTP middleware; use group.Authorize(...) or WithAuthorizer(...) so REST and MCP enforce identical policy")
+	}
 
 	successStatus := http.StatusOK
 	if cfg.hasStatus {
@@ -151,6 +195,9 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 		disallowUnknown := cfg.disallowUnknownFields
 		skipValidation := cfg.skipValidation
 		meta.MCPInvoker = func(ctx context.Context, args json.RawMessage) (any, error) {
+			if err := runAuthorizers(ctx, combinedAuthz); err != nil {
+				return nil, err
+			}
 			var input Req
 			if !reqIsEmpty {
 				trimmed := bytes.TrimSpace(args)
@@ -160,8 +207,11 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 				if err := decodeJSONReader(bytes.NewReader(trimmed), disallowUnknown, &input); err != nil {
 					return nil, err
 				}
+				if err := rejectNilDecoded(&input); err != nil {
+					return nil, err
+				}
 				if !skipValidation {
-					if err := validate.Validate(&input); err != nil {
+					if err := validateInput(&input); err != nil {
 						return nil, err
 					}
 				}
@@ -181,6 +231,14 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 	logger := base.logger
 
 	base.handleWithMeta(pattern, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if err := runAuthorizers(req.Context(), combinedAuthz); err != nil {
+			logHandlerError(logger, req.Context(), pattern, err)
+			if writeErr := response.FromError(w, err); writeErr != nil {
+				logger.ErrorContext(req.Context(), "failed to write authorization error response", slog.Any("error", writeErr))
+			}
+			return
+		}
+
 		var input Req
 		if !reqIsEmpty {
 			if err := decodeJSONBody(w, req, maxBody, cfg.disallowUnknownFields, &input); err != nil {
@@ -189,8 +247,14 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 				}
 				return
 			}
+			if err := rejectNilDecoded(&input); err != nil {
+				if writeErr := response.FromError(w, err); writeErr != nil {
+					logger.ErrorContext(req.Context(), "failed to write decode error response", slog.Any("error", writeErr))
+				}
+				return
+			}
 			if !cfg.skipValidation {
-				if err := validate.Validate(&input); err != nil {
+				if err := validateInput(&input); err != nil {
 					if writeErr := response.FromError(w, err); writeErr != nil {
 						logger.ErrorContext(req.Context(), "failed to write validation error response", slog.Any("error", writeErr))
 					}
@@ -201,20 +265,7 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 
 		res, err := fn(req.Context(), input)
 		if err != nil {
-			var pe *response.ProblemError
-			if !errors.As(err, &pe) {
-				logger.ErrorContext(req.Context(), "typed handler returned error",
-					slog.String("pattern", pattern),
-					slog.Any("error", err),
-				)
-			} else if pe.Err != nil {
-				logger.ErrorContext(req.Context(), "typed handler returned problem error",
-					slog.String("pattern", pattern),
-					slog.Int("status", pe.Problem.Status),
-					slog.String("code", pe.Problem.Code),
-					slog.Any("error", pe.Err),
-				)
-			}
+			logHandlerError(logger, req.Context(), pattern, err)
 			if writeErr := response.FromError(w, err); writeErr != nil {
 				logger.ErrorContext(req.Context(), "failed to write handler error response", slog.Any("error", writeErr))
 			}
@@ -225,13 +276,98 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if err := response.JSON(w, successStatus, res); err != nil {
+
+		// Encode completely before writing headers so serialization failures
+		// return a sanitized RFC 9457 HTTP 500 instead of 200 with an empty body.
+		var buf bytes.Buffer
+		if err := json.NewEncoder(&buf).Encode(res); err != nil {
+			logger.ErrorContext(req.Context(), "failed to encode JSON response",
+				slog.String("pattern", pattern),
+				slog.Any("error", err),
+			)
+			if writeErr := response.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "an internal error occurred"); writeErr != nil {
+				logger.ErrorContext(req.Context(), "failed to write encode error response", slog.Any("error", writeErr))
+			}
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(successStatus)
+		if _, err := w.Write(buf.Bytes()); err != nil {
 			logger.ErrorContext(req.Context(), "failed to write JSON response",
 				slog.String("pattern", pattern),
 				slog.Any("error", err),
 			)
 		}
 	}), meta)
+}
+
+func runAuthorizers(ctx context.Context, authz []Authorizer) error {
+	for _, fn := range authz {
+		if err := fn(ctx); err != nil {
+			var pe *response.ProblemError
+			if errors.As(err, &pe) {
+				return err
+			}
+			return response.WrapProblemError(http.StatusForbidden, "FORBIDDEN", "access denied", err)
+		}
+	}
+	return nil
+}
+
+func logHandlerError(logger *slog.Logger, ctx context.Context, pattern string, err error) {
+	var pe *response.ProblemError
+	if !errors.As(err, &pe) {
+		logger.ErrorContext(ctx, "typed handler returned error",
+			slog.String("pattern", pattern),
+			slog.Any("error", err),
+		)
+	} else if pe.Err != nil {
+		logger.ErrorContext(ctx, "typed handler returned problem error",
+			slog.String("pattern", pattern),
+			slog.Int("status", pe.Problem.Status),
+			slog.String("code", pe.Problem.Code),
+			slog.Any("error", pe.Err),
+		)
+	}
+}
+
+func validateSupportedRequestType(t reflect.Type) error {
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.Struct, reflect.Slice, reflect.Array, reflect.Map,
+		reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64,
+		reflect.Interface:
+		return nil
+	default:
+		return errors.New("unsupported request type " + t.String())
+	}
+}
+
+func rejectNilDecoded(inputPtr any) error {
+	rv := reflect.ValueOf(inputPtr).Elem()
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Slice, reflect.Map, reflect.Interface:
+		if rv.IsNil() {
+			return response.NewProblemError(http.StatusBadRequest, "INVALID_JSON", "request body must not be null")
+		}
+	}
+	return nil
+}
+
+func validateInput(inputPtr any) error {
+	rv := reflect.ValueOf(inputPtr).Elem()
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Slice, reflect.Array, reflect.Map, reflect.Interface:
+		return validate.Validate(rv.Interface())
+	default:
+		return validate.Validate(inputPtr)
+	}
 }
 
 func decodeJSONBody(w http.ResponseWriter, req *http.Request, maxBytes int64, disallowUnknown bool, dst any) error {
@@ -260,7 +396,7 @@ func decodeJSONReader(src io.Reader, disallowUnknown bool, dst any) error {
 	}
 
 	// Ensure the payload contains only a single JSON value.
-	var trailing any
+	var trailing json.RawMessage
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return response.NewProblemError(http.StatusBadRequest, "INVALID_JSON", "request body must contain a single JSON value")
 	}

@@ -2,7 +2,9 @@ package validate
 
 import (
 	"errors"
+	"math"
 	"net/http"
+	"reflect"
 	"testing"
 
 	"github.com/nagakotesh1994/velsu/pkg/response"
@@ -228,5 +230,89 @@ func TestValidateMalformedTagAndNil(t *testing.T) {
 	errs := Struct(bad{Count: 1, Mode: "x"})
 	if len(errs) != 2 {
 		t.Fatalf("expected 2 errors for malformed tags, got %+v", errs)
+	}
+}
+
+func TestValidateRootCollectionsAndMaps(t *testing.T) {
+	type Item struct {
+		Name string `json:"name" validate:"required,min=2"`
+	}
+
+	t.Run("root nil pointer rejected", func(t *testing.T) {
+		var p *Item
+		errs := Struct(p)
+		if len(errs) != 1 || errs[0].Rule != "required" {
+			t.Fatalf("expected required error for nil root pointer, got %+v", errs)
+		}
+	})
+
+	t.Run("root slice validates every element", func(t *testing.T) {
+		errs := Struct([]Item{{Name: "ok"}, {Name: "x"}, {Name: ""}})
+		if len(errs) != 2 || errs[0].Field != "[1].name" || errs[1].Field != "[2].name" {
+			t.Fatalf("unexpected root slice errors: %+v", errs)
+		}
+	})
+
+	t.Run("root map validates values deterministically", func(t *testing.T) {
+		errs := Struct(map[string]Item{
+			"beta":  {Name: "b"},
+			"alpha": {Name: ""},
+		})
+		if len(errs) != 2 || errs[0].Field != "alpha.name" || errs[1].Field != "beta.name" {
+			t.Fatalf("unexpected root map errors: %+v", errs)
+		}
+	})
+
+	t.Run("nested map values validated", func(t *testing.T) {
+		type Wrapper struct {
+			Items map[string]*Item `json:"items"`
+		}
+		errs := Struct(Wrapper{Items: map[string]*Item{"k1": {Name: "x"}}})
+		if len(errs) != 1 || errs[0].Field != "items[k1].name" {
+			t.Fatalf("unexpected nested map errors: %+v", errs)
+		}
+	})
+}
+
+func TestValidateExactIntegerBounds(t *testing.T) {
+	type BigInts struct {
+		// 9007199254740993 == 2^53 + 1; float64 rounds it down to 9007199254740992.
+		SignedMax   int64  `json:"signed_max" validate:"max=9007199254740992"`
+		SignedMin   int64  `json:"signed_min" validate:"min=9007199254740993"`
+		UnsignedMax uint64 `json:"unsigned_max" validate:"max=18446744073709551614"`
+		UnsignedMin uint64 `json:"unsigned_min" validate:"min=18446744073709551615"`
+	}
+
+	errs := Struct(BigInts{
+		SignedMax:   9007199254740993,
+		SignedMin:   9007199254740992,
+		UnsignedMax: math.MaxUint64,
+		UnsignedMin: math.MaxUint64 - 1,
+	})
+	if len(errs) != 4 {
+		t.Fatalf("expected all 4 exact int64/uint64 boundary violations, got %d: %+v", len(errs), errs)
+	}
+}
+
+func TestCompileTypeRejectsIncompatibleTags(t *testing.T) {
+	tests := []struct {
+		name string
+		typ  reflect.Type
+	}{
+		{name: "email on int", typ: reflect.TypeOf(struct{ N int `validate:"email"` }{})},
+		{name: "url on bool", typ: reflect.TypeOf(struct{ B bool `validate:"url"` }{})},
+		{name: "min on bool", typ: reflect.TypeOf(struct{ B bool `validate:"min=1"` }{})},
+		{name: "oneof on slice", typ: reflect.TypeOf(struct{ S []string `validate:"oneof=a b"` }{})},
+		{name: "float bound on int64", typ: reflect.TypeOf(struct{ N int64 `validate:"min=1.5"` }{})},
+		{name: "unknown rule", typ: reflect.TypeOf(struct{ S string `validate:"bogus"` }{})},
+		{name: "incompatible tag inside root slice", typ: reflect.TypeOf([]struct{ N int `validate:"email"` }{})},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := CompileType(tc.typ); err == nil {
+				t.Fatalf("expected CompileType to fail for %s", tc.name)
+			}
+		})
 	}
 }
