@@ -18,13 +18,20 @@ Velsu evolves strictly one verified phase at a time while preserving **0 externa
 - **`pkg/migrate` & `cmd/velsu`:** Zero-dep SQL/Go migration engine (`PostgresDialect`, `SQLiteDialect`, `MySQLDialect`), single-connection advisory locks, LF-normalized SHA-256 checksums, drift detection, batch/`--step` rollback, production guards, `RedactDSN`, and reusable `RunCLI`.
 - **`integrations/migrate-tests`:** Isolated module passing real `modernc.org/sqlite v1.64.0` + CLI end-to-end tests, plus optional PostgreSQL tests (`pgx/v5 v5.14.1`, skipped unless `VELSU_TEST_PG_DSN` is set).
 
+### Audit Remediation, Core Observability & Live DB Verification (`7824e25`, `0a43fea`, `c32195d`, `a79c31b`)
+- **Phase A P0 (`SEC-01`/`02`, `MIG-01`–`03`, `Q-09`, `Q-11`):** Fail-closed root-middleware MCP guard + `WithAllowPublicMCP()`, trusted `CancelScope`-only cancellation + duplicate active ID rejection (`-32600`) + bounded TTL (`4096`/`10m`) + monotonic generation cleanup, SQLite cross-process fenced lease table (`AcquireManagedLock`/`ErrLockLost`), single-lock `Fresh` (`upLocked`), verified FK restore + `driver.ErrBadConn` discard (`ErrForeignKeyRestoreFailed`), `README.md` sync, and CI updated to Go `1.26` & `1.27` with zero-dep check + `integrations/mcpsdk` + `integrations/migrate-tests`.
+- **Phase B Core (`SEC-03`–`06`, `MIG-04`, `MIG-05.01`/`02`/`07`):** Top-level JSON `null` rejection in REST, conflicting MCP protocol version rejection (`-32602`), required-pointer non-nullability + `additionalProperties: false` for `WithDisallowUnknownFields`, MCP non-object `inputSchema` wrapping (`{"value": ...}`), mutex-serialized `Router.Freeze()`, strict dry-run missing-table check, schema/DB-scoped Postgres/MySQL advisory locks with unlock return checks, Postgres empty `search_path` fail-closed + materialized view drop, and multi-format `RedactDSN`.
+- **Phase C Core Telemetry (`OBS-01`–`04`):** Shared `middleware.WithRouteScope` surviving `r.WithContext` clones, optional `RouteMatchHook`, panic-order-independent accounting (including `http.ErrAbortHandler`), and bounded MCP tool outcome metrics (`mcp.Config.Observer` / `velsu_mcp_tool_calls_total`).
+- **Live Database Tests (`integrations/migrate-tests`):** Verified live with `-race` against **PostgreSQL `16.16`**, **MySQL `8.0.46`** (`go-sql-driver/mysql v1.11.0`), and **SQLite** (including 2-OS-process lock & owner-loss tests).
+
 ## Planned (Not Implemented Yet)
 
 :::note Planned Features
 The items below do **not** exist in the repository yet. Do not depend on them until implemented and documented.
 :::
 
-1. **Go version bump decision:** Evaluate moving `go.mod` from `go 1.24` (EOL Feb 2026) to `go 1.26` and updating `.github/workflows/ci.yml`.
+1. **Go `go.mod` minimum bump:** CI now runs Go `1.26` & `1.27`; evaluate moving root `go.mod` from `go 1.24` (EOL Feb 2026) to `go 1.26`.
+2. **Extended Observability (`OBS-05`–`12`):** Latency histograms, `pkg/health` (`livez`/`readyz`/`startupz`), log/trace redaction policy, bounded async hook queues, runtime/DB pool metrics, and optional `integrations/observability-otel`.
 2. **Unified Contract Engine & Binding (`pkg/contract`, `pkg/binding`):** Compile contracts once at registration to remove hot-path reflection and support path/query/header/cookie/JSON/multipart binding, expanded validation (`uuid`, `ip`, regex `pattern`, conditional required, cross-field rules), full OpenAPI 3.1 parity (security schemes, auto 400/413/422 responses, primitive/collection MCP object-schema wrapping), and `Fuzz*` tests.
 3. **MCP Extensions & Zero-Dep AI SDK (`pkg/mcp`, `pkg/ai`, `pkg/aitest`):** Resources, URI templates, prompts, SSE progress notifications, pagination, `stdio` transport, provider-agnostic AI REST adapters, structured output, signed human-in-the-loop approvals, and fake test harnesses.
 4. **App Core Subsystems (Zero-Dep Stdlib):** `pkg/config`, `pkg/tasks`, `pkg/events`, `pkg/auth` (RBAC policies/gates, rate limiter with IPv6 `/64` grouping, audit logging), `pkg/cache`, `pkg/storage`, `pkg/queue`, `pkg/workflow`, `pkg/schedule`, `pkg/notify`, `pkg/lang`, `pkg/health`.

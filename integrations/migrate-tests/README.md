@@ -37,4 +37,25 @@ cd integrations/migrate-tests
 VELSU_TEST_PG_DSN="postgres://postgres:yourpass@127.0.0.1:5432/velsu_test?sslmode=disable" go test -v ./...
 ```
 
-When `VELSU_TEST_PG_DSN` is unset, `TestPostgresEndToEndLockingAndNoTransaction` cleanly skips via `t.Skip`.
+When `VELSU_TEST_PG_DSN` is unset, the PostgreSQL tests cleanly skip via `t.Skip`.
+
+## Run Optional Local MySQL Tests
+
+Use a **disposable test database** (uses `github.com/go-sql-driver/mysql v1.11.0` strictly inside this isolated module).
+
+**Windows (PowerShell):**
+
+```powershell
+$env:VELSU_TEST_MYSQL_DSN="velsu_test:yourpass@tcp(127.0.0.1:3306)/velsu_test"
+Set-Location D:\Framework\velsu\integrations\migrate-tests
+go test -v ./...
+```
+
+**Linux / macOS:**
+
+```bash
+cd integrations/migrate-tests
+VELSU_TEST_MYSQL_DSN="velsu_test:yourpass@tcp(127.0.0.1:3306)/velsu_test" go test -v -race ./...
+```
+
+When `VELSU_TEST_MYSQL_DSN` is unset, `TestMySQLEndToEndLockingAndFKRestore` cleanly skips via `t.Skip`.

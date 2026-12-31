@@ -55,13 +55,15 @@ admin.Authorize(requireAdmin)
 
 Non-`*response.ProblemError` errors returned by an `Authorizer` are automatically wrapped as `403 FORBIDDEN`.
 
-:::warning Security Guard for MCP + Group Middleware
+:::warning Security Guard for MCP + Raw HTTP Middleware
 Registering `velsu.WithMCPTool(...)` on a non-root group that has raw HTTP middleware **panics loudly** because opaque HTTP middleware cannot execute over MCP. Express shared access control via `group.Authorize(...)` or `velsu.WithAuthorizer(...)`.
+
+Likewise, when **root** HTTP middleware is registered (either before `HandleTyped` or added later via `app.Use(...)`), every MCP-exposed route must explicitly declare either an `Authorizer` or `velsu.WithAllowPublicMCP()`—otherwise registration panics (fail-closed) so path-based REST middleware can never be silently bypassed over `/mcp`.
 :::
 
 ## Explicit Route Freezing & Mutex Safety
 
-- `Freeze()` locks the router tree against further `Handle`, `HandleFunc`, `HandleTyped`, `Use`, `Group`, or `Authorize` calls (panics on late mutation).
+- `Freeze()` acquires `r.mu.Lock()` before marking the router tree frozen so no in-flight registration can finish after `Freeze()` returns, and panics on any subsequent `Handle`, `HandleFunc`, `HandleTyped`, `Use`, `Group`, or `Authorize` call.
 - Called automatically on first `ServeHTTP`, `App.Serve`, first `/openapi.json` build, and first `/mcp` request so REST, OpenAPI, and MCP never drift out of sync.
 - Check state with `app.IsFrozen()`.
 - Route registration uses `defer r.mu.Unlock()` so even a recovered duplicate-route panic leaves the router usable.

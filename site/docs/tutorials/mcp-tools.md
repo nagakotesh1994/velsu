@@ -124,4 +124,6 @@ curl -i -X POST http://localhost:8080/mcp \
 
 - **Registering two MCP routes with the same tool name:** Fails loudly with a panic at registration (or via `mcp.ValidateTools(app)`).
 - **Putting raw HTTP middleware on a group with `WithMCPTool`:** Panics at registration—move policy logic into `group.Authorize(...)` or `velsu.WithAuthorizer(...)`.
+- **Adding root HTTP middleware with `WithMCPTool`:** Also panics unless the route declares an `Authorizer` or explicit `velsu.WithAllowPublicMCP()`.
+- **Conflicting protocol versions:** Sending different values in `MCP-Protocol-Version` header and `_meta.protocolVersion` returns `-32602`.
 - **Browser calls blocked with 403:** Add the exact frontend origin (scheme + host + port, no trailing slash or path) to `AllowedOrigins`.

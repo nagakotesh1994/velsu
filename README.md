@@ -7,19 +7,19 @@ Named after Lord Kartikeya's *Shakti Vel* spear—focused, fast, and minimal.
 ## Features
 
 - **Zero third-party dependencies** — core `go.mod` uses only the Go standard library (`net/http`, `database/sql`, `io/fs`, `embed`, `log/slog`, `encoding/json`, `reflect`, `crypto/rand`, `crypto/sha256`, `flag`). External drivers and SDK tests live in separate modules under `integrations/`.
-- **Hardened routing on `http.ServeMux` (`pkg/router`)** — isolated nested groups, lock-free root middleware dispatch (covers `404`/`405`), `defer`-protected registration mutex, and deterministic `Freeze()` lifecycle preventing REST/OpenAPI/MCP drift.
-- **Unified REST & MCP Authorization (`Authorizer`)** — attach transport-independent policies via `r.Authorize(...)` or `velsu.WithAuthorizer(...)` so REST and MCP enforce identical access control. Exposing `WithMCPTool` on a group with opaque raw HTTP middleware fails loudly at registration.
-- **Generic typed handlers (`velsu.Handle[Req, Res]`)** — JSON decoding with body-size caps, single-value enforcement, `null`/nil rejection, opt-in `WithDisallowUnknownFields`, registration-time `CompileType` tag checks, and encode-before-header HTTP `500` RFC 9457 fallbacks.
+- **Hardened routing on `http.ServeMux` (`pkg/router`)** — isolated nested groups, lock-free root middleware dispatch (covers `404`/`405`), `defer`-protected registration mutex, and mutex-serialized `Freeze()` lifecycle preventing REST/OpenAPI/MCP drift.
+- **Unified REST & MCP Authorization (`Authorizer`)** — attach transport-independent policies via `r.Authorize(...)` or `velsu.WithAuthorizer(...)` so REST and MCP enforce identical access control. Exposing `WithMCPTool` on a group with opaque raw HTTP middleware fails loudly; when root HTTP middleware is registered, MCP tools must explicitly declare an `Authorizer` or `velsu.WithAllowPublicMCP()`.
+- **Generic typed handlers (`velsu.Handle[Req, Res]`)** — JSON decoding with body-size caps, single-value enforcement, top-level `null`/nil rejection across structs, scalars, pointers, slices, and maps, opt-in `WithDisallowUnknownFields`, registration-time `CompileType` tag checks, and encode-before-header HTTP `500` RFC 9457 fallbacks.
 - **Recursive Validation (`pkg/validate`)** — zero-dep validator supporting structs, pointers, slices, arrays, and maps (sorted keys), exact `int64`/`uint64` bounds (`min`/`max`), `required`, `omitempty`, `oneof`, `email`, and `url`.
 - **RFC 9457 Problem Details & SSE (`pkg/response`)** — `application/problem+json` error responses (`422` structured `errors[]`), sanitized `500` responses, and `SSEWriter`/`StreamSSE` with header-injection sanitization and automatic write-deadline clearing via `http.ResponseController`.
-- **Auto OpenAPI 3.1 (`pkg/openapi`)** — reflects over registered routes and Go structs (nested/embedded structs, slices, maps, pointers, `validate` tags, cycle guards) to serve `GET /openapi.json` and a toggleable offline-friendly `GET /docs`.
+- **Auto OpenAPI 3.1 (`pkg/openapi`)** — reflects over registered routes and Go structs (nested/embedded structs, slices, maps, pointers, non-nullable `required` pointers, `additionalProperties: false` for `WithDisallowUnknownFields`, `validate` tags, cycle guards) to serve `GET /openapi.json` and a toggleable offline-friendly `GET /docs`.
 - **Dual-Version MCP Engine (`pkg/mcp`)** — opt routes in with `velsu.WithMCPTool(...)` over JSON-RPC 2.0 `POST /mcp` supporting:
-  - **`2025-03-26` (Streamable HTTP):** incoming batch arrays, `initialize`, `ping`, caller-scoped `notifications/cancelled`.
-  - **`2026-07-28` (stateless):** `server/discover`, `_meta` negotiation, `Mcp-Method`/`Mcp-Name` verification, `resultType`, disconnect = cancel, no `Mcp-Session-Id`.
-  - Enforced `Origin` allowlist (`403`), optional `Authenticator` (`401`) & `ToolAuthorizer`, strict single-message EOF parsing, exact raw JSON-RPC ID preservation (`9007199254740993`), and unique tool-name enforcement.
+  - **`2025-03-26` (Streamable HTTP):** incoming batch arrays, `initialize`, `ping`, `notifications/initialized`, trusted-scope `notifications/cancelled`.
+  - **`2026-07-28` (stateless):** `server/discover`, `_meta` negotiation (rejects conflicting header vs `_meta` versions), `Mcp-Method`/`Mcp-Name` verification, `resultType`, disconnect = cancel, no `Mcp-Session-Id`.
+  - Enforced `Origin` allowlist (`403`), optional `Authenticator` (`401`), `ToolAuthorizer`, and `Observer` (`*telemetry.Collector`), strict single-message EOF parsing, exact raw JSON-RPC ID preservation (`9007199254740993`), duplicate active ID rejection (`-32600`) with bounded TTL + monotonic generation cleanup, non-object `inputSchema` wrapping (`{"value": ...}`), and unique tool-name enforcement.
   - Verified against the official `github.com/modelcontextprotocol/go-sdk v1.9.1` inside `integrations/mcpsdk/`.
-- **Laravel-Inspired Database Migrations (`pkg/migrate`, `cmd/velsu`)** — SQL/Go migrations for PostgreSQL, SQLite, and MySQL with single-`*sql.Conn` advisory locks, LF-normalized SHA-256 checksums, drift detection, batch/`--step` rollback, production guards (`--force`, `--allow-destructive`), `RedactDSN`, and reusable `RunCLI`.
-- **Lightweight Observability (`pkg/telemetry`)** — atomic HTTP metrics, bounded method cardinality (unknown methods → `OTHER`), `r.Pattern` route bucketing, Prometheus text exposition, 1xx-safe `statusWriter`, and optional `Hook` interface.
+- **Laravel-Inspired Database Migrations (`pkg/migrate`, `cmd/velsu`)** — SQL/Go migrations for PostgreSQL, SQLite, and MySQL with schema-scoped `pg_advisory_lock`/`GET_LOCK` (return value verified), fenced SQLite cross-process lease table (`AcquireManagedLock`/`ErrLockLost`), single-lock `Fresh` (drop + rebuild + seed), verified FK restore with `driver.ErrBadConn` discard on failure (`ErrForeignKeyRestoreFailed`), strict dry-run missing-table detection, LF-normalized SHA-256 checksums, drift detection, batch/`--step` rollback, production guards (`--force`, `--allow-destructive`), multi-format `RedactDSN`, and reusable `RunCLI`.
+- **Lightweight Observability (`pkg/telemetry`)** — atomic HTTP and MCP tool metrics, bounded method (`OTHER`) and MCP outcome labels, shared route scope surviving `r.WithContext` clones, optional `RouteMatchHook`, panic-order-independent accounting (including `http.ErrAbortHandler`), Prometheus text exposition, 1xx-safe `statusWriter`, and optional `Hook` interface.
 
 ## Install
 
@@ -134,7 +134,7 @@ go run ./examples/migrations
 | Module | Purpose |
 | --- | --- |
 | `integrations/mcpsdk` | Official `github.com/modelcontextprotocol/go-sdk v1.9.1` interoperability tests |
-| `integrations/migrate-tests` | Real `modernc.org/sqlite v1.64.0` + CLI tests and optional `pgx/v5 v5.14.1` PostgreSQL tests |
+| `integrations/migrate-tests` | Real `modernc.org/sqlite v1.64.0` + CLI tests and optional `pgx/v5 v5.14.1` (PostgreSQL) & `go-sql-driver/mysql v1.11.0` (MySQL) live tests |
 
 ## Benchmarks vs. Standard `net/http`
 
@@ -156,13 +156,14 @@ Static and path-parameter routing added **0 extra allocations** over raw `net/ht
 
 ```bash
 # Core module (0 external dependencies)
+go list -m all
 go vet ./...
 go test -race -cover ./...   # or `go test -cover ./...` on Windows without GCC
 go build ./...
 
 # Isolated integration test modules
-(cd integrations/mcpsdk && go test -v ./...)
-(cd integrations/migrate-tests && go vet ./... && go test -v -cover ./...)
+(cd integrations/mcpsdk && go vet ./... && go test -race -v ./...)
+(cd integrations/migrate-tests && go vet ./... && go test -race -v -cover ./...)
 ```
 
 ## Documentation

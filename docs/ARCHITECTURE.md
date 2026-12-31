@@ -22,7 +22,7 @@ velsu/
 │   └── migrate/              # Zero-dep SQL/Go migrations (postgres, sqlite, mysql) & reusable RunCLI
 ├── integrations/             # Separate Go modules (external deps kept out of core)
 │   ├── mcpsdk/               # Official github.com/modelcontextprotocol/go-sdk v1.9.1 interop tests
-│   └── migrate-tests/        # Real modernc.org/sqlite + optional pgx/v5 integration tests
+│   └── migrate-tests/        # Real modernc.org/sqlite + optional pgx/v5 (Postgres) & go-sql-driver/mysql (MySQL) tests
 ├── examples/
 │   ├── basic/                # REST + validation + OpenAPI 3.1 + MCP + SSE demo
 │   └── migrations/           # embed.FS + migrate.RunCLI wiring example
@@ -30,7 +30,7 @@ velsu/
 │   ├── ARCHITECTURE.md       # This document
 │   ├── ALL_PHASES_ROADMAP.md # Complete roadmap & honest status
 │   └── MIGRATIONS.md         # Copy-paste Postgres/SQLite/MySQL migration guide
-└── .github/workflows/ci.yml  # Ubuntu CI: go vet, go test -race -cover, go build
+└── .github/workflows/ci.yml  # Ubuntu CI (Go 1.26 & 1.27): zero-dep check, vet, -race, build, integrations/*
 ```
 
 ## 2. Core Design Principles
@@ -56,8 +56,9 @@ velsu/
    - OpenAPI `3.1.0` JSON Schema generation (`GET /openapi.json` & toggleable offline `GET /docs`)
    - MCP tool JSON Schema (`$defs`) and direct handler execution (zero loopback overhead)
 4. **Defense in Depth & Explicit Lifecycles:**
-   - **Route Freezing:** `Router.ServeHTTP`, `App.Serve`, first `/openapi.json` build, and first `/mcp` request freeze the router so REST, OpenAPI, and MCP metadata can never drift.
-   - **Unified Policy Enforcement:** Transport-independent `Authorizer` policies run identically for REST and MCP; `WithMCPTool` on a non-root group with opaque raw HTTP middleware panics loudly at registration.
-   - **MCP Transport Boundary:** Origin allowlist validation (`403`), optional `Authenticator` (`401`) and `ToolAuthorizer`, strict single-message full-body parsing, exact raw JSON-RPC ID preservation, and caller-scoped cancellation (`(scope, rawID)`).
+   - **Route Freezing:** `Router.Freeze()` acquires `r.mu.Lock()` before setting the frozen flag on `ServeHTTP`, `App.Serve`, first `/openapi.json` build, and first `/mcp` request so REST, OpenAPI, and MCP metadata can never drift.
+   - **Unified Policy Enforcement:** Transport-independent `Authorizer` policies run identically for REST and MCP; `WithMCPTool` on a non-root group with opaque raw HTTP middleware panics loudly, and root middleware requires either an `Authorizer` or explicit `WithAllowPublicMCP()`.
+   - **MCP Transport Boundary:** Origin allowlist validation (`403`), optional `Authenticator` (`401`), `ToolAuthorizer`, and `Observer` (`*telemetry.Collector`), strict single-message full-body parsing, conflicting version rejection (`-32602`), non-object `inputSchema` wrapping (`{"value": ...}`), exact raw JSON-RPC ID preservation, and trusted `CancelScope`-only cancellation with duplicate active ID rejection (`-32600`), bounded TTL (`4096`/`10m`), and generation-checked cleanup.
+   - **Observability Safety:** Shared `middleware.WithRouteScope` preserves canonical route templates across `r.WithContext` clones and fires optional `RouteMatchHook`; panic-order-independent finalization (including `http.ErrAbortHandler`); bounded MCP tool outcome metrics separate from HTTP `2xx`.
    - **Safe Responses & Timeouts:** Marshal-before-header HTTP `500` RFC 9457 fallback, bounded request bodies, production server timeouts with explicit `WithWriteTimeout(0)` override and automatic SSE write-deadline clearing, and HTTP 1xx informational header passthrough.
 5. **Modular Integration Boundary:** Heavy drivers (`pgx/v5`, `modernc.org/sqlite`, future Valkey/S3/OTel/auth-crypto) always live in separate Go modules under `integrations/` so downstream apps pay only for what they import and core stays strictly zero-dependency.
