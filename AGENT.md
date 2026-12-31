@@ -9,10 +9,10 @@
 - **Isolated Integrations:** All third-party drivers, SDK interop tests, and heavy adapters live in separate Go modules under `integrations/*/go.mod` (currently `integrations/mcpsdk` and `integrations/migrate-tests`).
 - **Framework Only:** Keep this repository strictly for the reusable `velsu` framework, CLI (`cmd/velsu`), and minimal runnable examples (`examples/`). Do **not** add application-specific business logic, frontend monorepos, or Dockerfiles.
 - **No Shortcuts / No Silent Errors:** Never leave `// TODO` stubs in critical paths, never swallow errors (`_ = err`), never leak internal error details or DSN passwords to clients/logs, and always write failure-path regression tests.
-- **Consistent Module Path:** `github.com/nagakotesh1994/velsu` (`go 1.24` currently; EOL Feb 2026 — bump to `go 1.26` only after explicit sign-off).
+- **Consistent Module Path:** `github.com/nagakotesh1994/velsu` (`go 1.26` minimum; CI runs Go `1.26` and `1.27` with `-race`, zero-dep check, live Postgres/MySQL/SQLite, and `govulncheck`).
 
 ## 2. Current Package Map
-- **Core (0 external deps):** `velsu` (root), `pkg/router`, `pkg/middleware`, `pkg/response`, `pkg/validate`, `pkg/openapi`, `pkg/mcp`, `pkg/telemetry`, `pkg/migrate`, `cmd/velsu`
+- **Core (0 external deps):** `velsu` (root), `pkg/router`, `pkg/middleware`, `pkg/response`, `pkg/validate`, `pkg/openapi`, `pkg/mcp`, `pkg/telemetry`, `pkg/health`, `pkg/migrate`, `cmd/velsu`
 - **Examples:** `examples/basic`, `examples/migrations`
 - **Isolated Integration Test Modules (separate `go.mod`):**
   - `integrations/mcpsdk` — official `github.com/modelcontextprotocol/go-sdk v1.9.1` interop tests

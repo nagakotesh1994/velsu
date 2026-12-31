@@ -307,3 +307,55 @@ func TestTelemetryMCPMetricsExposition(t *testing.T) {
 		}
 	}
 }
+
+type panickingHook struct{}
+
+func (panickingHook) OnRequestStart(ctx context.Context, method, route string) context.Context {
+	panic("hook start panic")
+}
+func (panickingHook) OnRouteMatched(ctx context.Context, route string) {
+	panic("hook match panic")
+}
+func (panickingHook) OnRequestEnd(ctx context.Context, info RequestInfo) {
+	panic("hook end panic")
+}
+
+func TestTelemetryHistogramCardinalityAndHookSafety(t *testing.T) {
+	c := New(panickingHook{})
+	c.SetMaxRouteSeries(2)
+
+	r := router.New()
+	r.Use(c.Middleware())
+	for _, p := range []string{"/a", "/b", "/c"} {
+		r.Get(p, func(w http.ResponseWriter, req *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("hello"))
+		})
+	}
+	for _, p := range []string{"/a", "/b", "/c"} {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("route %s failed due to panicking hook: got %d", p, rec.Code)
+		}
+	}
+
+	snap := c.Snapshot()
+	if snap.DroppedSeries != 1 {
+		t.Fatalf("expected 1 dropped/overflow series, got %d", snap.DroppedSeries)
+	}
+	rec := httptest.NewRecorder()
+	c.MetricsHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		`velsu_http_response_bytes_total{method="GET",route="/a"} 5`,
+		`velsu_http_request_duration_seconds_bucket{method="GET",route="/a",le="+Inf"} 1`,
+		`velsu_http_request_duration_seconds_count{method="GET",route="/a"} 1`,
+		`velsu_telemetry_dropped_series_total 1`,
+		`route="overflow"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, body)
+		}
+	}
+}

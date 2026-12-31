@@ -5,13 +5,9 @@ title: Installation
 
 ## Prerequisites
 
-- **Go `1.24` or newer** (core `go.mod` currently specifies `go 1.24` for compatibility; GitHub Actions CI runs supported Go **`1.26`** and **`1.27`** with `-race` across core and `integrations/*`).
+- **Go `1.26` or newer** (core `go.mod` specifies `go 1.26`; GitHub Actions CI runs supported Go **`1.26`** and **`1.27`** with `-race`, live PostgreSQL/MySQL/SQLite services, zero-dep enforcement, and `govulncheck`).
 - **No C compiler (CGO) required** for building or running Velsu. Running `go test -race` locally requires GCC/Clang on Windows (CI runs `-race` automatically on Ubuntu).
 - **No Docker required.**
-
-:::note Go Version Note
-Go `1.24` reached end-of-life in February 2026. The module currently keeps `go 1.24` in `go.mod` to avoid silently breaking older callers, while CI tests supported `1.26` and `1.27`. Bumping the minimum declaration in `go.mod` is tracked on the [Roadmap](/docs/roadmap).
-:::
 
 ## Create a New Project
 

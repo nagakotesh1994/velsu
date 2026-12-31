@@ -5,6 +5,9 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Vet, Test & Build (Go ${{ matrix.go-version }})
@@ -83,3 +86,9 @@ jobs:
         run: |
           go vet ./...
           go test -race -v -count=1 ./...
+
+      - name: Vulnerability scan (govulncheck)
+        run: |
+          go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+          (cd integrations/mcpsdk && go run golang.org/x/vuln/cmd/govulncheck@latest ./...)
+          (cd integrations/migrate-tests && go run golang.org/x/vuln/cmd/govulncheck@latest ./...)

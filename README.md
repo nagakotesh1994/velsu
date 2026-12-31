@@ -125,7 +125,8 @@ go run ./examples/migrations
 | `pkg/validate` | Recursive struct/slice/map validator, exact `int64`/`uint64` bounds, registration-time `CompileType` |
 | `pkg/openapi` | OpenAPI `3.1.0` spec builder, standalone JSON Schema (`$defs`), `/openapi.json`, toggleable `/docs` |
 | `pkg/mcp` | Dual-version JSON-RPC `2.0` MCP engine (`2025-03-26` + stateless `2026-07-28`), Origin/auth, cancellation |
-| `pkg/telemetry` | Atomic HTTP metrics, bounded method labels (`OTHER`), Prometheus exposition, `Hook` interface |
+| `pkg/telemetry` | Atomic HTTP & MCP metrics, latency histograms, DB pool stats, Prometheus exposition, safe `Hook` interface |
+| `pkg/health` | Zero-dep `/livez`, `/readyz`, `/startupz` probes with bounded timeouts, drain transitions, sanitized JSON |
 | `pkg/migrate` | Zero-dep SQL/Go migrations (`postgres`, `sqlite`, `mysql`), advisory locks, checksums, `RunCLI` |
 | `cmd/velsu` | Standalone zero-dep CLI (`make:migration`, `version`, `help`) |
 

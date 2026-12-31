@@ -28,9 +28,19 @@ app.Get("/metrics", metrics.MetricsHandler())
 
 ## Prometheus Text Format & Snapshots
 
-- `metrics.MetricsHandler()` emits `text/plain; version=0.0.4; charset=utf-8` with `velsu_http_in_flight_requests`, `velsu_process_uptime_seconds`, `velsu_http_requests_total`, `velsu_http_request_duration_seconds_sum`, `velsu_http_responses_total`, `velsu_mcp_tool_in_flight`, `velsu_mcp_tool_calls_total`, and `velsu_mcp_tool_duration_seconds_sum`.
+- `metrics.MetricsHandler()` emits `text/plain; version=0.0.4; charset=utf-8` with:
+  - `velsu_http_in_flight_requests`, `velsu_process_uptime_seconds`, `velsu_telemetry_dropped_series_total`
+  - `velsu_http_requests_total`, `velsu_http_response_bytes_total`, `velsu_http_responses_total`
+  - `velsu_http_request_duration_seconds` histogram (`_bucket{le=...}`, `_sum`, `_count`)
+  - `velsu_mcp_tool_in_flight`, `velsu_mcp_tool_calls_total`, `velsu_mcp_tool_duration_seconds_sum`
+  - `velsu_db_pool_*` gauges/counters when `metrics.RegisterDBStats("primary", db)` is registered
+- `metrics.SetMaxRouteSeries(n)` caps distinct `(method, route)` series (default `500`), collapsing excess routes into `"overflow"`.
 - `metrics.Snapshot()` returns a deterministic sorted point-in-time struct for JSON endpoints or custom exporters.
+
+## Health Probes (`pkg/health`)
+
+`health.New(logger)` exposes zero-dependency `LiveHandler()` (`/livez`), `StartupHandler()` (`/startupz`), and `ReadyHandler()` (`/readyz`) with bounded per-check timeouts, `SetStarted(true)`, `MarkDraining()`, panic recovery, and sanitized JSON (no DSNs or internal errors leaked).
 
 ## Custom Tracing / Metrics Hooks
 
-Implement `telemetry.Hook` (`OnRequestStart` / `OnRequestEnd`)—and optionally `telemetry.RouteMatchHook` (`OnRouteMatched`) to receive the canonical route pattern as soon as the router selects a route—and pass it to `telemetry.New(myHook)`.
+Implement `telemetry.Hook` (`OnRequestStart` / `OnRequestEnd`)—and optionally `telemetry.RouteMatchHook` (`OnRouteMatched`) to receive the canonical route pattern as soon as the router selects a route—and pass it to `telemetry.New(myHook)`. Panics inside hooks are recovered safely so observability never breaks application responses.

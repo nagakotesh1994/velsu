@@ -1,3 +1,3 @@
 module github.com/nagakotesh1994/velsu
 
-go 1.24
+go 1.26
