@@ -91,3 +91,43 @@ func TestHealthLifecycleAndDrain(t *testing.T) {
 		t.Fatalf("livez while draining got %d, want 200", liveAfter.Code)
 	}
 }
+
+func TestHealthDeadlineIgnoredAndLogRedaction(t *testing.T) {
+	// H-02: callback that ignores ctx deadline and returns nil must still be unhealthy.
+	// H-03: synthetic secret in callback error must appear in neither response nor logs.
+	var logBuf strings.Builder
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	reg := New(logger)
+	reg.SetStarted(true)
+
+	reg.Register("slow_ignores_ctx", true, 20*time.Millisecond, func(context.Context) error {
+		time.Sleep(45 * time.Millisecond)
+		return nil
+	})
+	reg.Register("leaky_db", true, time.Second, func(context.Context) error {
+		return errors.New("dial postgres://admin:SUPER_SECRET_PW@10.0.0.5:5432/prod failed")
+	})
+
+	rec := httptest.NewRecorder()
+	reg.ReadyHandler()(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var parsed Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if parsed.Checks["slow_ignores_ctx"].Status != "unhealthy" {
+		t.Fatalf("H-02 regression: callback ignoring deadline reported %q, want unhealthy", parsed.Checks["slow_ignores_ctx"].Status)
+	}
+	if strings.Contains(rec.Body.String(), "SUPER_SECRET_PW") {
+		t.Fatalf("H-03 regression: secret leaked in HTTP response: %s", rec.Body.String())
+	}
+	if strings.Contains(logBuf.String(), "SUPER_SECRET_PW") {
+		t.Fatalf("H-03 regression: secret leaked in logs: %s", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), `"reason":"timeout"`) || !strings.Contains(logBuf.String(), `"reason":"check_failed"`) {
+		t.Fatalf("expected sanitized reason classifications in logs, got %s", logBuf.String())
+	}
+}

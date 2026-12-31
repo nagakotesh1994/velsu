@@ -604,3 +604,45 @@ func TestSQLiteUpSeedRunsUnderLock(t *testing.T) {
 		t.Fatal("R-01 regression: second runner acquired lock while Up Seed was running")
 	}
 }
+
+func TestSQLiteLongSeedOwnershipLossDetected(t *testing.T) {
+	// H-01: when a seed callback overruns the lease and a second process takes
+	// ownership, the stale runner must detect ErrLockLost loudly after seed
+	// returns without deleting the new owner's lock row.
+	dbPath := filepath.Join(t.TempDir(), "long_seed_loss.db")
+	dsn := "file:" + filepath.ToSlash(dbPath) + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(2)
+
+	runner, err := migrate.New(db, migrate.SQLiteDialect{}, migrate.WithSeed(func(ctx context.Context, db *sql.DB) error {
+		future := time.Now().UTC().Add(10 * time.Minute).UnixNano()
+		_, err := db.ExecContext(ctx, `UPDATE "velsu_migrations_lock" SET owner = 'second-runner', expires_at = ? WHERE id = 1`, future)
+		return err
+	}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := runner.Register(migrate.Migration{
+		Version: "20261231090000",
+		Name:    "init",
+		UpSQL:   "CREATE TABLE items (id INTEGER PRIMARY KEY);",
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	_, runErr := runner.Up(context.Background(), migrate.UpOptions{Seed: true})
+	if !errors.Is(runErr, migrate.ErrLockLost) {
+		t.Fatalf("H-01 regression: expected ErrLockLost when seed loses lease, got %v", runErr)
+	}
+	var owner string
+	if err := db.QueryRowContext(context.Background(), `SELECT owner FROM "velsu_migrations_lock" WHERE id = 1`).Scan(&owner); err != nil {
+		t.Fatalf("read lock owner: %v", err)
+	}
+	if owner != "second-runner" {
+		t.Fatalf("stale runner clobbered lock owner: got %q, want second-runner", owner)
+	}
+}

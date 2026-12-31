@@ -28,7 +28,7 @@ Report vulnerabilities privately via GitHub Security Advisories on `https://gith
 - **Database Migrations:**
   - Never run `migrate:fresh` against production data. Production requires both `--force` and `--allow-destructive`.
   - Use `migrate.RedactDSN(dsn)` when logging DSNs.
-  - Individual non-transactional SQLite migrations must complete within `sqliteLockLease` (5 minutes).
+  - **SQLite lease contract (`H-01`):** Velsu enforces single-runner maintenance semantics on SQLite using an atomic `<tableName>_lock` lease table (`sqliteLockLease = 5m`). Pre/post ownership checks (`VerifyAndRenew` and transactional commit fencing) catch expired/replaced leases loudly with `ErrLockLost`, but cannot undo already-committed side effects inside a user callback or single blocking non-transactional SQL statement that overruns the lease window. Keep individual non-transactional SQLite migrations and seed callbacks bounded within the lease duration.
 
 ## Known Limitations
 

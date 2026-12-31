@@ -1,11 +1,12 @@
 // Package health provides zero-dependency liveness, readiness, and startup
 // HTTP probes with bounded per-check timeouts, drain transitions, and sanitized
-// JSON responses (never leaking DSNs, stack traces, or credentials).
+// JSON responses and logs (never leaking DSNs, stack traces, or credentials).
 package health
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -17,8 +18,10 @@ import (
 
 const defaultCheckTimeout = 2 * time.Second
 
-// CheckFunc evaluates the health of a single dependency. Implementations should
-// honor ctx cancellation and return nil when healthy.
+// CheckFunc evaluates the health of a single dependency. Implementations MUST
+// cooperate with ctx cancellation and deadlines (blocking callbacks that ignore
+// ctx cannot be forcibly terminated without risking goroutine leaks). Return nil
+// only when the dependency is healthy before ctx expires (H-02).
 type CheckFunc func(ctx context.Context) error
 
 type registeredCheck struct {
@@ -119,8 +122,9 @@ func (r *Registry) StartupHandler() http.HandlerFunc {
 }
 
 // ReadyHandler serves GET /readyz. Returns 503 when not started, when draining,
-// or when any required check fails or exceeds its timeout. Detailed error strings
-// are logged server-side and never included in the HTTP response.
+// or when any required check fails or exceeds its deadline (even if a callback
+// ignored ctx and returned nil, H-02). Raw callback error strings are never
+// included in HTTP responses or default failure logs to prevent leaking secrets (H-03).
 func (r *Registry) ReadyHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		if !r.started.Load() {
@@ -144,11 +148,25 @@ func (r *Registry) ReadyHandler() http.HandlerFunc {
 		results := make(map[string]CheckStatus, len(snapshot))
 		allOK := true
 		for _, chk := range snapshot {
-			checkCtx, cancel := context.WithTimeout(req.Context(), chk.timeout)
-			start := time.Now()
-			err := runCheckSafely(checkCtx, chk.fn)
-			dur := time.Since(start)
-			cancel()
+			var (
+				err error
+				dur time.Duration
+			)
+			// Short-circuit remaining checks if the probe request itself expired.
+			if reqErr := req.Context().Err(); reqErr != nil {
+				err = reqErr
+			} else {
+				checkCtx, cancel := context.WithTimeout(req.Context(), chk.timeout)
+				start := time.Now()
+				err = runCheckSafely(checkCtx, chk.fn)
+				dur = time.Since(start)
+				// Classify elapsed timeout/cancellation BEFORE calling cancel() so a
+				// check that ignored ctx and returned nil is still marked unhealthy (H-02).
+				if err == nil && checkCtx.Err() != nil {
+					err = checkCtx.Err()
+				}
+				cancel()
+			}
 
 			status := "ok"
 			if err != nil {
@@ -159,7 +177,8 @@ func (r *Registry) ReadyHandler() http.HandlerFunc {
 				r.logger.WarnContext(req.Context(), "health check failed",
 					slog.String("check", chk.name),
 					slog.Bool("required", chk.required),
-					slog.Any("error", err),
+					slog.String("reason", classifyCheckError(err)),
+					slog.Float64("duration_ms", float64(dur.Microseconds())/1000.0),
 				)
 			}
 			results[chk.name] = CheckStatus{
@@ -183,10 +202,23 @@ func (r *Registry) ReadyHandler() http.HandlerFunc {
 	}
 }
 
+func classifyCheckError(err error) string {
+	switch {
+	case errors.Is(err, errPanicCheck):
+		return "panic"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "check_failed"
+	}
+}
+
 func runCheckSafely(ctx context.Context, fn CheckFunc) (err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
-			err = context.Canceled
+			err = errPanicCheck
 			if s, ok := rec.(string); ok && strings.TrimSpace(s) != "" {
 				err = errPanicCheck
 			}

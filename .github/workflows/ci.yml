@@ -52,6 +52,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go-version }}
+          cache: false
 
       - name: Verify zero third-party Go dependencies in core
         run: |
@@ -89,6 +90,6 @@ jobs:
 
       - name: Vulnerability scan (govulncheck)
         run: |
-          go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-          (cd integrations/mcpsdk && go run golang.org/x/vuln/cmd/govulncheck@latest ./...)
-          (cd integrations/migrate-tests && go run golang.org/x/vuln/cmd/govulncheck@latest ./...)
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+          (cd integrations/mcpsdk && go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...)
+          (cd integrations/migrate-tests && go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...)
