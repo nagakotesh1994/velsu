@@ -168,10 +168,14 @@ func Build(r router.Registrar, cfg Config) Document {
 
 		if rt.IsTyped {
 			if rt.RequestType != nil && rt.RequestType != emptyType {
+				reqSchema := gen.schemaFor(rt.RequestType)
+				if rt.DisallowUnknownFields {
+					reqSchema = closedObjectSchema(gen, reqSchema)
+				}
 				op.RequestBody = &RequestBody{
 					Required: true,
 					Content: map[string]MediaType{
-						"application/json": {Schema: gen.schemaFor(rt.RequestType)},
+						"application/json": {Schema: reqSchema},
 					},
 				}
 				probSchema := gen.schemaFor(problemType)
@@ -393,4 +397,29 @@ func normalizePath(path string) (openAPIPath string, params []Parameter) {
 		})
 	}
 	return openAPIPath, params
+}
+
+// closedObjectSchema returns a schema equivalent to s with
+// additionalProperties: false when s is an object schema without mutating any
+// shared component schema that may also be used as a response type (SEC-05).
+func closedObjectSchema(gen *schemaGenerator, s *Schema) *Schema {
+	if s == nil {
+		return nil
+	}
+	if s.Ref == "" {
+		if s.Type == "object" && s.AdditionalProperties == nil {
+			cp := *s
+			cp.AdditionalProperties = false
+			return &cp
+		}
+		return s
+	}
+	name := strings.TrimPrefix(s.Ref, gen.refPrefix)
+	target, ok := gen.schemas[name]
+	if !ok || target.Type != "object" || target.AdditionalProperties != nil {
+		return s
+	}
+	cp := *target
+	cp.AdditionalProperties = false
+	return &cp
 }

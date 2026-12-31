@@ -40,13 +40,14 @@ type RouteInfo struct {
 	SuccessStatus      int
 	RequestType        reflect.Type
 	ResponseType       reflect.Type
-	IsTyped            bool
-	MCPTool            bool
-	MCPToolName        string
-	MCPToolDescription string
-	MCPInvoker         MCPInvoker
-	HasAuthorizer      bool
-	AllowPublicMCP     bool
+	IsTyped               bool
+	DisallowUnknownFields bool
+	MCPTool               bool
+	MCPToolName           string
+	MCPToolDescription    string
+	MCPInvoker            MCPInvoker
+	HasAuthorizer         bool
+	AllowPublicMCP        bool
 }
 
 // Registrar is implemented by *Router (and any type embedding it, such as *velsu.App)
@@ -134,10 +135,17 @@ func (r *Router) Logger() *slog.Logger {
 }
 
 // Freeze locks the router tree so no further routes, groups, middleware, or
-// authorizers can be registered. It is safe to call multiple times and is
-// invoked automatically when serving begins or OpenAPI/MCP metadata is built.
+// authorizers can be registered. It acquires the router mutation lock so no
+// in-flight registration can complete after Freeze returns (SEC-06). It is safe
+// to call multiple times and is invoked automatically when serving begins or
+// OpenAPI/MCP metadata is built.
 func (r *Router) Freeze() {
+	if r.frozen.Load() {
+		return
+	}
+	r.mu.Lock()
 	r.frozen.Store(true)
+	r.mu.Unlock()
 }
 
 // IsFrozen reports whether the router tree has been frozen against mutations.
@@ -289,8 +297,22 @@ func (r *Router) handleWithMeta(pattern string, h http.Handler, meta RouteInfo) 
 	}
 
 	wrapped := h
+	// Publish canonical route pattern into the shared request scope so outer
+	// telemetry/hooks observe the exact matched route even across r.WithContext clones.
+	canonicalPattern := fullPattern
+	patternPublisher := middleware.Middleware(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			middleware.SetRoutePattern(req.Context(), canonicalPattern)
+			next.ServeHTTP(w, req)
+		})
+	})
 	if !r.isRoot && len(r.middlewares) > 0 {
-		wrapped = middleware.Chain(h, slices.Clone(r.middlewares)...)
+		mws := make([]middleware.Middleware, 0, len(r.middlewares)+1)
+		mws = append(mws, patternPublisher)
+		mws = append(mws, slices.Clone(r.middlewares)...)
+		wrapped = middleware.Chain(h, mws...)
+	} else {
+		wrapped = patternPublisher(h)
 	}
 	// If mux.Handle panics on duplicate/conflicting pattern, defer above releases
 	// r.mu and neither toolNames nor routes is polluted.
@@ -351,7 +373,7 @@ func (r *Router) Delete(path string, fn http.HandlerFunc) {
 // the root middleware chain into ServeMux.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if !r.frozen.Load() {
-		r.frozen.Store(true)
+		r.Freeze()
 	}
 	h := *r.compiledRoot.Load()
 	h.ServeHTTP(w, req)

@@ -18,12 +18,32 @@ import (
 const DefaultTable = "velsu_migrations"
 
 // ErrForeignKeyRestoreFailed is returned (joined with any primary drop error)
-// when restoring foreign-key enforcement fails at the end of DropAllObjects.
-// Note: outside a database/sql/driver implementation, callers holding *sql.Conn
-// cannot inject driver.ErrBadConn directly to force the pool to discard the
-// physical connection. Callers must surface this error loudly and avoid
-// assuming foreign-key checks remain enabled on that connection.
+// when restoring foreign-key enforcement fails or cannot be verified at the end
+// of DropAllObjects. When returned through Runner.withLockedConn, Velsu invokes
+// conn.Raw returning driver.ErrBadConn so database/sql discards the tainted
+// physical connection instead of returning it to the pool.
 var ErrForeignKeyRestoreFailed = errors.New("migrate: failed to restore foreign key setting")
+
+// ErrLockLost is returned when a migration runner detects that it no longer
+// owns its migration lease (for example after lease expiry or external takeover).
+var ErrLockLost = errors.New("migrate: migration lock ownership lost")
+
+// LockHandle represents an acquired migration lease with explicit fencing/renewal
+// and owner-scoped release.
+type LockHandle interface {
+	// VerifyAndRenew confirms this handle still owns the lock and extends its lease.
+	// Returns ErrLockLost if ownership has expired or been replaced.
+	VerifyAndRenew(ctx context.Context) error
+	// Release releases the lock if still owned by this handle.
+	// Returns ErrLockLost if the lock was no longer held by this handle.
+	Release(ctx context.Context) error
+}
+
+// LockOwner is optionally implemented by Dialects that provide fenced/renewable
+// lease handles so Runner can verify and extend ownership between migration steps.
+type LockOwner interface {
+	AcquireManagedLock(ctx context.Context, conn *sql.Conn, table string) (LockHandle, error)
+}
 
 var (
 	tableNameRegex         = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
@@ -104,15 +124,20 @@ func (PostgresDialect) MaxBatchSQL(table string) string {
 }
 
 // AcquireLock takes a session-level PostgreSQL advisory lock on conn and returns
-// a release function bound to that exact same *sql.Conn.
+// a release function bound to that exact same *sql.Conn that verifies the boolean
+// unlock return value.
 func (PostgresDialect) AcquireLock(ctx context.Context, conn *sql.Conn, table string) (func(context.Context) error, error) {
 	lockID := postgresLockKey(table)
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, lockID); err != nil {
 		return nil, fmt.Errorf("migrate: acquire postgres advisory lock: %w", err)
 	}
 	return func(unlockCtx context.Context) error {
-		if _, err := conn.ExecContext(unlockCtx, `SELECT pg_advisory_unlock($1)`, lockID); err != nil {
+		var unlocked bool
+		if err := conn.QueryRowContext(unlockCtx, `SELECT pg_advisory_unlock($1)`, lockID).Scan(&unlocked); err != nil {
 			return fmt.Errorf("migrate: release postgres advisory lock: %w", err)
+		}
+		if !unlocked {
+			return fmt.Errorf("migrate: postgres advisory lock %d was not held during unlock", lockID)
 		}
 		return nil
 	}, nil
@@ -186,11 +211,19 @@ func (SQLiteDialect) MaxBatchSQL(table string) string {
 // AcquireLock serializes migrations across independent processes and connections
 // using an atomic lease row in "<tableName>_lock" via autocommit SQL statements
 // so it does not conflict with per-migration conn.BeginTx transactions.
-//
-// Trade-off: stale locks left by crashed processes are reclaimed automatically
-// after sqliteLockLease (default 5m). Individual migrations running longer than
-// sqliteLockLease should ensure they complete within the lease window.
-func (SQLiteDialect) AcquireLock(ctx context.Context, conn *sql.Conn, table string) (func(context.Context) error, error) {
+func (d SQLiteDialect) AcquireLock(ctx context.Context, conn *sql.Conn, table string) (func(context.Context) error, error) {
+	handle, err := d.AcquireManagedLock(ctx, conn, table)
+	if err != nil {
+		return nil, err
+	}
+	return handle.Release, nil
+}
+
+// AcquireManagedLock acquires a fenced, renewable SQLite lease handle backed by
+// "<tableName>_lock". Runner calls VerifyAndRenew between migration steps and
+// before committing transactions so a holder whose lease expired or was replaced
+// fails loudly with ErrLockLost instead of continuing to mutate the database.
+func (SQLiteDialect) AcquireManagedLock(ctx context.Context, conn *sql.Conn, table string) (LockHandle, error) {
 	if err := ValidateTableName(table); err != nil {
 		return nil, err
 	}
@@ -243,24 +276,73 @@ WHERE %s.expires_at <= excluded.acquired_at`, quoted, quoted)
 				return nil, fmt.Errorf("migrate: acquire sqlite lock %q: %w", lockTable, err)
 			}
 		} else if affected, affErr := res.RowsAffected(); affErr == nil && affected == 1 {
-			releaseSQL := fmt.Sprintf(`DELETE FROM %s WHERE id = 1 AND owner = ?`, quoted)
-			return func(unlockCtx context.Context) error {
-				for {
-					_, delErr := conn.ExecContext(unlockCtx, releaseSQL, owner)
-					if delErr == nil {
-						return nil
-					}
-					if !isSQLiteBusyError(delErr) || unlockCtx.Err() != nil {
-						return fmt.Errorf("migrate: release sqlite lock %q: %w", lockTable, delErr)
-					}
-					if waitErr := waitPoll(unlockCtx, sqliteLockPollInterval); waitErr != nil {
-						return fmt.Errorf("migrate: release sqlite lock %q: %w", lockTable, errors.Join(delErr, waitErr))
-					}
-				}
+			return &sqliteLockHandle{
+				conn:      conn,
+				lockTable: lockTable,
+				quoted:    quoted,
+				owner:     owner,
 			}, nil
 		}
 		if err := waitPoll(ctx, sqliteLockPollInterval); err != nil {
 			return nil, fmt.Errorf("migrate: timed out acquiring sqlite lock %q: %w", lockTable, err)
+		}
+	}
+}
+
+type sqliteLockHandle struct {
+	conn      *sql.Conn
+	lockTable string
+	quoted    string
+	owner     string
+}
+
+func (h *sqliteLockHandle) VerifyAndRenew(ctx context.Context) error {
+	return h.verifyAndRenewExec(ctx, h.conn)
+}
+
+// verifyAndRenewExec atomically confirms ownership and extends expires_at on
+// either *sql.Conn (between steps) or *sql.Tx (immediately before Commit).
+func (h *sqliteLockHandle) verifyAndRenewExec(ctx context.Context, exec Execer) error {
+	renewSQL := fmt.Sprintf(`UPDATE %s SET expires_at = ? WHERE id = 1 AND owner = ? AND expires_at > ?`, h.quoted)
+	for {
+		now := time.Now().UTC().UnixNano()
+		expires := now + sqliteLockLease.Nanoseconds()
+		res, err := exec.ExecContext(ctx, renewSQL, expires, h.owner, now)
+		if err != nil {
+			if !isSQLiteBusyError(err) || ctx.Err() != nil {
+				return fmt.Errorf("migrate: renew sqlite lock %q: %w", h.lockTable, err)
+			}
+			if waitErr := waitPoll(ctx, sqliteLockPollInterval); waitErr != nil {
+				return fmt.Errorf("migrate: renew sqlite lock %q: %w", h.lockTable, errors.Join(err, waitErr))
+			}
+			continue
+		}
+		affected, affErr := res.RowsAffected()
+		if affErr != nil {
+			return fmt.Errorf("migrate: verify sqlite lock %q: %w", h.lockTable, affErr)
+		}
+		if affected != 1 {
+			return fmt.Errorf("%w: sqlite lock %q owned by another runner or expired", ErrLockLost, h.lockTable)
+		}
+		return nil
+	}
+}
+
+func (h *sqliteLockHandle) Release(unlockCtx context.Context) error {
+	releaseSQL := fmt.Sprintf(`DELETE FROM %s WHERE id = 1 AND owner = ?`, h.quoted)
+	for {
+		res, delErr := h.conn.ExecContext(unlockCtx, releaseSQL, h.owner)
+		if delErr == nil {
+			if affected, affErr := res.RowsAffected(); affErr == nil && affected == 0 {
+				return fmt.Errorf("%w: sqlite lock %q was no longer held at release", ErrLockLost, h.lockTable)
+			}
+			return nil
+		}
+		if !isSQLiteBusyError(delErr) || unlockCtx.Err() != nil {
+			return fmt.Errorf("migrate: release sqlite lock %q: %w", h.lockTable, delErr)
+		}
+		if waitErr := waitPoll(unlockCtx, sqliteLockPollInterval); waitErr != nil {
+			return fmt.Errorf("migrate: release sqlite lock %q: %w", h.lockTable, errors.Join(delErr, waitErr))
 		}
 	}
 }
@@ -290,11 +372,11 @@ func waitPoll(ctx context.Context, d time.Duration) error {
 // active migration lock table (<excludeTable>_lock) so Fresh retains exclusivity
 // continuously across drop and rebuild.
 //
-// Foreign-key restoration uses a named return and a bounded non-canceled context
-// (context.WithoutCancel + 5s timeout) so restoration errors are never dropped.
-// Note: Go's database/sql does not allow callers outside a driver to mark an
-// arbitrary *sql.Conn as driver.ErrBadConn on restore failure; callers must
-// treat ErrForeignKeyRestoreFailed as fatal for that connection.
+// Foreign-key restoration uses a named return, a bounded non-canceled context
+// (context.WithoutCancel + 5s timeout), and post-restore read verification.
+// If restoration or verification fails, ErrForeignKeyRestoreFailed is joined
+// into retErr and Runner.withLockedConn discards the physical connection via
+// conn.Raw returning driver.ErrBadConn.
 func (SQLiteDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, excludeTable string) (retErr error) {
 	var prevFK int64
 	if err := conn.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&prevFK); err != nil {
@@ -309,6 +391,15 @@ func (SQLiteDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, exclude
 			defer cancel()
 			if _, err := conn.ExecContext(restoreCtx, `PRAGMA foreign_keys = ON`); err != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("%w: sqlite foreign_keys=%d: %w", ErrForeignKeyRestoreFailed, prevFK, err))
+				return
+			}
+			var restoredFK int64
+			if err := conn.QueryRowContext(restoreCtx, `PRAGMA foreign_keys`).Scan(&restoredFK); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("%w: verify sqlite foreign_keys=%d: %w", ErrForeignKeyRestoreFailed, prevFK, err))
+				return
+			}
+			if restoredFK != prevFK {
+				retErr = errors.Join(retErr, fmt.Errorf("%w: sqlite foreign_keys expected %d, got %d", ErrForeignKeyRestoreFailed, prevFK, restoredFK))
 			}
 		}()
 	}
@@ -390,8 +481,12 @@ func (MySQLDialect) AcquireLock(ctx context.Context, conn *sql.Conn, table strin
 		return nil, fmt.Errorf("migrate: timed out or failed acquiring mysql lock %q", lockName)
 	}
 	return func(unlockCtx context.Context) error {
-		if _, err := conn.ExecContext(unlockCtx, `SELECT RELEASE_LOCK(?)`, lockName); err != nil {
+		var released sql.NullInt64
+		if err := conn.QueryRowContext(unlockCtx, `SELECT RELEASE_LOCK(?)`, lockName).Scan(&released); err != nil {
 			return fmt.Errorf("migrate: release mysql lock %q: %w", lockName, err)
+		}
+		if !released.Valid || released.Int64 != 1 {
+			return fmt.Errorf("migrate: mysql lock %q was not held or could not be released", lockName)
 		}
 		return nil
 	}, nil
@@ -399,11 +494,11 @@ func (MySQLDialect) AcquireLock(ctx context.Context, conn *sql.Conn, table strin
 
 // DropAllObjects drops all views and base tables in the current MySQL database.
 // It reads and restores the prior @@SESSION.foreign_key_checks value using a
-// named return and a bounded non-canceled context (context.WithoutCancel + 5s
-// timeout) so restoration errors are never lost.
-// Note: Go's database/sql does not allow callers outside a driver to mark an
-// arbitrary *sql.Conn as driver.ErrBadConn on restore failure; callers must
-// treat ErrForeignKeyRestoreFailed as fatal for that connection.
+// named return, a bounded non-canceled context (context.WithoutCancel + 5s
+// timeout), and post-restore read verification. If restoration or verification
+// fails, ErrForeignKeyRestoreFailed is joined into retErr and
+// Runner.withLockedConn discards the physical connection via conn.Raw returning
+// driver.ErrBadConn.
 func (MySQLDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, _ string) (retErr error) {
 	var prevFK int64
 	if err := conn.QueryRowContext(ctx, `SELECT @@SESSION.foreign_key_checks`).Scan(&prevFK); err != nil {
@@ -418,6 +513,15 @@ func (MySQLDialect) DropAllObjects(ctx context.Context, conn *sql.Conn, _ string
 			defer cancel()
 			if _, err := conn.ExecContext(restoreCtx, `SET FOREIGN_KEY_CHECKS = 1`); err != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("%w: mysql foreign_key_checks=%d: %w", ErrForeignKeyRestoreFailed, prevFK, err))
+				return
+			}
+			var restoredFK int64
+			if err := conn.QueryRowContext(restoreCtx, `SELECT @@SESSION.foreign_key_checks`).Scan(&restoredFK); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("%w: verify mysql foreign_key_checks=%d: %w", ErrForeignKeyRestoreFailed, prevFK, err))
+				return
+			}
+			if restoredFK != prevFK {
+				retErr = errors.Join(retErr, fmt.Errorf("%w: mysql foreign_key_checks expected %d, got %d", ErrForeignKeyRestoreFailed, prevFK, restoredFK))
 			}
 		}()
 	}

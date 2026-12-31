@@ -27,14 +27,19 @@ type recordedOp struct {
 type stubDB struct {
 	mu             sync.Mutex
 	nextConnID     atomic.Int64
+	closedConns    atomic.Int64
 	ops            []recordedOp
 	applied        []AppliedRecord
 	failOnSubstr   string
 	failErr        error
 	failUnlock     bool
+	unlockReturns0 bool
 	failFKRestore  bool
 	fkRestoreErr   error
 	prevFKValue    int64
+	fkDisabled     bool
+	forceBadPostFK bool
+	queryErr       error
 	cancelOnSubstr string
 	cancelFunc     context.CancelFunc
 }
@@ -73,7 +78,10 @@ type stubConn struct {
 }
 
 func (c *stubConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
-func (c *stubConn) Close() error                        { return nil }
+func (c *stubConn) Close() error {
+	c.state.closedConns.Add(1)
+	return nil
+}
 func (c *stubConn) Begin() (driver.Tx, error)           { return c.BeginTx(context.Background(), driver.TxOptions{}) }
 
 func (c *stubConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
@@ -97,6 +105,18 @@ func (c *stubConn) ExecContext(ctx context.Context, query string, args []driver.
 			return nil, c.state.fkRestoreErr
 		}
 		return nil, errors.New("simulated FK restore failure")
+	}
+	if strings.Contains(query, "foreign_keys = OFF") || strings.Contains(query, "FOREIGN_KEY_CHECKS = 0") {
+		c.state.mu.Lock()
+		c.state.fkDisabled = true
+		c.state.mu.Unlock()
+	}
+	if strings.Contains(query, "foreign_keys = ON") || strings.Contains(query, "FOREIGN_KEY_CHECKS = 1") {
+		c.state.mu.Lock()
+		if !c.state.forceBadPostFK {
+			c.state.fkDisabled = false
+		}
+		c.state.mu.Unlock()
 	}
 	if c.state.failUnlock && (strings.Contains(query, "pg_advisory_unlock") || strings.Contains(query, "RELEASE_LOCK")) {
 		return nil, errors.New("unlock connection hiccup")
@@ -136,8 +156,30 @@ func (c *stubConn) ExecContext(ctx context.Context, query string, args []driver.
 
 func (c *stubConn) QueryContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	c.state.record(c.id, "QUERY", query, ctx.Err())
+	if strings.Contains(query, "pg_advisory_unlock") {
+		if c.state.failUnlock {
+			return nil, errors.New("unlock connection hiccup")
+		}
+		return &stubRows{cols: []string{"unlocked"}, rows: [][]driver.Value{{!c.state.unlockReturns0}}}, nil
+	}
+	if strings.Contains(query, "RELEASE_LOCK") {
+		if c.state.failUnlock {
+			return nil, errors.New("unlock connection hiccup")
+		}
+		val := int64(1)
+		if c.state.unlockReturns0 {
+			val = 0
+		}
+		return &stubRows{cols: []string{"released"}, rows: [][]driver.Value{{val}}}, nil
+	}
 	if strings.Contains(query, "PRAGMA foreign_keys") || strings.Contains(strings.ToLower(query), "foreign_key_checks") {
-		return &stubRows{cols: []string{"fk"}, rows: [][]driver.Value{{c.state.prevFKValue}}}, nil
+		c.state.mu.Lock()
+		val := c.state.prevFKValue
+		if c.state.fkDisabled {
+			val = 0
+		}
+		c.state.mu.Unlock()
+		return &stubRows{cols: []string{"fk"}, rows: [][]driver.Value{{val}}}, nil
 	}
 	if strings.Contains(query, "GET_LOCK") {
 		return &stubRows{cols: []string{"locked"}, rows: [][]driver.Value{{int64(1)}}}, nil
@@ -149,6 +191,9 @@ func (c *stubConn) QueryContext(ctx context.Context, query string, _ []driver.Na
 		return &stubRows{cols: []string{"table_name"}, rows: [][]driver.Value{{"victim_table"}}}, nil
 	}
 	if strings.Contains(query, "SELECT version, name, batch, checksum, applied_at") {
+		if c.state.queryErr != nil {
+			return nil, c.state.queryErr
+		}
 		c.state.mu.Lock()
 		rows := make([][]driver.Value, 0, len(c.state.applied))
 		for _, rec := range c.state.applied {
@@ -646,6 +691,99 @@ func TestForeignKeyRestoreError(t *testing.T) {
 			}
 			if !sawRestore {
 				t.Fatalf("expected restore query %q to run", tc.restoreSub)
+			}
+		})
+	}
+}
+
+func TestForeignKeyFailedSessionNotReused(t *testing.T) {
+	// MIG-03 residual: when FK restoration fails or verification mismatches,
+	// withLockedConn must discard the physical connection via driver.ErrBadConn
+	// so the next caller never receives a tainted session.
+	db, state := openStubDB()
+	defer db.Close()
+	state.prevFKValue = 1
+	state.forceBadPostFK = true // Exec succeeds, but read-back still reports 0!
+
+	runner, err := New(db, MySQLDialect{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = runner.Fresh(context.Background(), FreshOptions{})
+	if !errors.Is(err, ErrForeignKeyRestoreFailed) {
+		t.Fatalf("expected ErrForeignKeyRestoreFailed on post-restore mismatch, got %v", err)
+	}
+	if state.closedConns.Load() == 0 {
+		t.Fatal("expected poisoned physical connection to be closed/discarded from pool")
+	}
+
+	// Verify next acquired connection is a fresh connection (id > 1).
+	state.forceBadPostFK = false
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer conn.Close()
+	var gotID int64
+	if err := conn.QueryRowContext(context.Background(), `SELECT @@SESSION.foreign_key_checks`).Scan(&gotID); err != nil {
+		t.Fatalf("probe conn: %v", err)
+	}
+	ops := state.snapshotOps()
+	last := ops[len(ops)-1]
+	if last.connID <= 1 {
+		t.Fatalf("expected fresh connection id > 1 after discard, got %d", last.connID)
+	}
+}
+
+func TestDryRunPropagatesDBError(t *testing.T) {
+	// MIG-04: DryRun treats only missing tracking table as empty history;
+	// permission denied / connection errors must propagate.
+	db, state := openStubDB()
+	defer db.Close()
+
+	runner, err := New(db, PostgresDialect{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_ = runner.Register(Migration{Version: "20261231081500", Name: "init", UpSQL: "CREATE TABLE t (id INT);"})
+
+	state.queryErr = errors.New(`ERROR: relation "velsu_migrations" does not exist (SQLSTATE 42P01)`)
+	actions, err := runner.Up(context.Background(), UpOptions{DryRun: true})
+	if err != nil || len(actions) != 1 {
+		t.Fatalf("missing table should yield pending plan, got actions=%+v err=%v", actions, err)
+	}
+
+	permErr := errors.New("permission denied for table velsu_migrations")
+	state.queryErr = permErr
+	if _, err := runner.Up(context.Background(), UpOptions{DryRun: true}); !errors.Is(err, permErr) {
+		t.Fatalf("MIG-04 regression: expected permission error to propagate, got %v", err)
+	}
+}
+
+func TestMigrationDialectUnlock(t *testing.T) {
+	// MIG-05.01: Postgres/MySQL unlock must inspect return value instead of ignoring it.
+	for _, tc := range []struct {
+		name    string
+		dialect Dialect
+	}{
+		{name: "postgres", dialect: PostgresDialect{}},
+		{name: "mysql", dialect: MySQLDialect{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, state := openStubDB()
+			defer db.Close()
+			state.unlockReturns0 = true
+			conn, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatalf("db.Conn: %v", err)
+			}
+			defer conn.Close()
+			release, err := tc.dialect.AcquireLock(context.Background(), conn, DefaultTable)
+			if err != nil {
+				t.Fatalf("AcquireLock: %v", err)
+			}
+			if err := release(context.Background()); err == nil {
+				t.Fatalf("%s: expected error when unlock reports lock not held", tc.name)
 			}
 		})
 	}

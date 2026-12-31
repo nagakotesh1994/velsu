@@ -618,3 +618,76 @@ func TestHandleTypedRejectsIncompatibleTagsAndUnsafeMCP(t *testing.T) {
 		r.Use(func(next http.Handler) http.Handler { return next })
 	})
 }
+
+func TestRESTRejectsTopLevelNull(t *testing.T) {
+	// SEC-03: top-level JSON literal null must be rejected for non-pointer
+	// struct and scalar request types while valid zero values are accepted.
+	type payload struct {
+		Name string `json:"name"`
+	}
+	var structCalls, intCalls int
+	r := New()
+	HandleTyped(r, "POST /struct", func(ctx context.Context, req payload) (Empty, error) {
+		structCalls++
+		return Empty{}, nil
+	})
+	HandleTyped(r, "POST /int", func(ctx context.Context, req int) (int, error) {
+		intCalls++
+		return req, nil
+	})
+
+	for _, body := range []string{`null`, "  null\n"} {
+		rec1 := httptest.NewRecorder()
+		r.ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/struct", strings.NewReader(body)))
+		if rec1.Code != http.StatusBadRequest {
+			t.Fatalf("struct body %q: got status %d, want 400", body, rec1.Code)
+		}
+		rec2 := httptest.NewRecorder()
+		r.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/int", strings.NewReader(body)))
+		if rec2.Code != http.StatusBadRequest {
+			t.Fatalf("int body %q: got status %d, want 400", body, rec2.Code)
+		}
+	}
+	if structCalls != 0 || intCalls != 0 {
+		t.Fatalf("expected handlers never called on null, got struct=%d int=%d", structCalls, intCalls)
+	}
+
+	// Valid zero value must still succeed.
+	zeroRec := httptest.NewRecorder()
+	r.ServeHTTP(zeroRec, httptest.NewRequest(http.MethodPost, "/int", strings.NewReader(`0`)))
+	if zeroRec.Code != http.StatusOK || intCalls != 1 {
+		t.Fatalf("expected 0 to succeed, got status=%d calls=%d body=%s", zeroRec.Code, intCalls, zeroRec.Body.String())
+	}
+}
+
+func TestFreezeSerializesRegistration(t *testing.T) {
+	// SEC-06: Freeze acquires the mutation lock so concurrent registration either
+	// completes before Freeze returns or panics cleanly afterwards.
+	r := New()
+	var wg sync.WaitGroup
+	var panics int
+	var mu sync.Mutex
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			defer func() {
+				if recover() != nil {
+					mu.Lock()
+					panics++
+					mu.Unlock()
+				}
+			}()
+			r.Get("/r/"+string(rune('a'+idx)), func(w http.ResponseWriter, _ *http.Request) {})
+		}(i)
+	}
+	r.Freeze()
+	afterCount := len(r.Routes())
+	wg.Wait()
+	if !r.IsFrozen() {
+		t.Fatal("expected router frozen")
+	}
+	if len(r.Routes()) != afterCount {
+		t.Fatalf("route count mutated after Freeze returned: before=%d after=%d", afterCount, len(r.Routes()))
+	}
+}

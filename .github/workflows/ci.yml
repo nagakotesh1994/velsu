@@ -23,6 +23,16 @@ jobs:
         with:
           go-version: ${{ matrix.go-version }}
 
+      - name: Verify zero third-party Go dependencies in core
+        run: |
+          test "$(go list -m all)" = "github.com/nagakotesh1994/velsu"
+          bad=$(go list -deps -test -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./... | grep -v '^github\.com/nagakotesh1994/velsu' || true)
+          if [ -n "$bad" ]; then
+            echo "Unexpected third-party dependency in core:"
+            echo "$bad"
+            exit 1
+          fi
+
       - name: Vet
         run: go vet ./...
 
@@ -31,3 +41,15 @@ jobs:
 
       - name: Build
         run: go build ./...
+
+      - name: Test integrations/mcpsdk
+        working-directory: integrations/mcpsdk
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+      - name: Test integrations/migrate-tests
+        working-directory: integrations/migrate-tests
+        run: |
+          go vet ./...
+          go test -race -v ./...

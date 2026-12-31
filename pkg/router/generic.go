@@ -196,19 +196,20 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 	}
 
 	meta := RouteInfo{
-		Summary:            cfg.summary,
-		Description:        cfg.description,
-		Tags:               cfg.tags,
-		OperationID:        cfg.operationID,
-		SuccessStatus:      successStatus,
-		RequestType:        reqType,
-		ResponseType:       resType,
-		IsTyped:            true,
-		MCPTool:            cfg.mcpEnabled,
-		MCPToolName:        cfg.mcpName,
-		MCPToolDescription: cfg.mcpDescription,
-		HasAuthorizer:      len(combinedAuthz) > 0,
-		AllowPublicMCP:     cfg.allowPublicMCP,
+		Summary:               cfg.summary,
+		Description:           cfg.description,
+		Tags:                  cfg.tags,
+		OperationID:           cfg.operationID,
+		SuccessStatus:         successStatus,
+		RequestType:           reqType,
+		ResponseType:          resType,
+		IsTyped:               true,
+		DisallowUnknownFields: cfg.disallowUnknownFields,
+		MCPTool:               cfg.mcpEnabled,
+		MCPToolName:           cfg.mcpName,
+		MCPToolDescription:    cfg.mcpDescription,
+		HasAuthorizer:         len(combinedAuthz) > 0,
+		AllowPublicMCP:        cfg.allowPublicMCP,
 	}
 
 	if cfg.mcpEnabled {
@@ -399,16 +400,30 @@ func decodeJSONBody(w http.ResponseWriter, req *http.Request, maxBytes int64, di
 }
 
 func decodeJSONReader(src io.Reader, disallowUnknown bool, dst any) error {
-	dec := json.NewDecoder(src)
+	// Read full bounded payload so top-level literal JSON "null" can be rejected
+	// consistently for structs, scalars, slices, maps, and pointers (SEC-03).
+	raw, err := io.ReadAll(src)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return response.NewProblemError(http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+		}
+		return response.WrapProblemError(http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body", err)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return response.NewProblemError(http.StatusBadRequest, "INVALID_JSON", "request body must not be empty")
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return response.NewProblemError(http.StatusBadRequest, "INVALID_JSON", "request body must not be null")
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	if disallowUnknown {
 		dec.DisallowUnknownFields()
 	}
 
 	if err := dec.Decode(dst); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			return response.NewProblemError(http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
-		}
 		if errors.Is(err, io.EOF) {
 			return response.NewProblemError(http.StatusBadRequest, "INVALID_JSON", "request body must not be empty")
 		}

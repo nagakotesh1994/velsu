@@ -273,3 +273,48 @@ func TestOpenAPIFreezesRouterOnFirstRequest(t *testing.T) {
 		return router.Empty{}, nil
 	})
 }
+
+func TestSchemaMatchesRuntime(t *testing.T) {
+	// SEC-05: required pointer fields must not advertise null, and
+	// WithDisallowUnknownFields must emit additionalProperties:false on the
+	// request schema without mutating the shared response schema.
+	type Item struct {
+		Name *string `json:"name" validate:"required"`
+		Note *string `json:"note,omitempty"`
+	}
+
+	r := router.New()
+	router.HandleTyped(r, "POST /items", func(ctx context.Context, req Item) (Item, error) {
+		return req, nil
+	}, router.WithDisallowUnknownFields())
+
+	doc := Build(r, Config{Title: "Parity", Version: "1.0.0"})
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal doc: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal doc: %v", err)
+	}
+
+	op := parsed["paths"].(map[string]any)["/items"].(map[string]any)["post"].(map[string]any)
+	reqSchema := op["requestBody"].(map[string]any)["content"].(map[string]any)["application/json"].(map[string]any)["schema"].(map[string]any)
+	if reqSchema["additionalProperties"] != false {
+		t.Fatalf("expected request schema additionalProperties=false, got %#v", reqSchema["additionalProperties"])
+	}
+	props := reqSchema["properties"].(map[string]any)
+	if got := props["name"].(map[string]any)["type"]; got != "string" {
+		t.Fatalf("required *string must emit type \"string\" (non-nullable), got %#v", got)
+	}
+	noteType, ok := props["note"].(map[string]any)["type"].([]any)
+	if !ok || len(noteType) != 2 {
+		t.Fatalf("optional *string must stay nullable, got %#v", props["note"])
+	}
+
+	// Response component schema must remain unaffected (no forced additionalProperties:false).
+	resRef := parsed["components"].(map[string]any)["schemas"].(map[string]any)["Item"].(map[string]any)
+	if _, exists := resRef["additionalProperties"]; exists {
+		t.Fatalf("response component schema must not be mutated with additionalProperties, got %#v", resRef)
+	}
+}

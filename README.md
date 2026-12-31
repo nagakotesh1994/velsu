@@ -81,6 +81,7 @@ func main() {
 		AllowedOrigins: []string{"https://app.example.com"},
 	})
 
+	// Serve /metrics on a private admin listener or protected route in production.
 	app.Get("/metrics", metrics.MetricsHandler())
 
 	api := app.Group("/api/v1")
@@ -91,6 +92,9 @@ func main() {
 		velsu.WithSummary("Create an item"),
 		velsu.WithTags("items"),
 		velsu.WithMCPTool("create_item", "Validate and create a new item"),
+		// Required when root HTTP middleware is registered: use Authorize / WithAuthorizer
+		// for protected routes, or WithAllowPublicMCP() explicitly for public tools.
+		velsu.WithAllowPublicMCP(),
 	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

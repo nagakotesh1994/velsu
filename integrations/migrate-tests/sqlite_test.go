@@ -3,6 +3,7 @@ package migratetests
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -455,5 +456,53 @@ func TestMigrationLockAcrossProcesses(t *testing.T) {
 	}
 	if err := release(context.Background()); err != nil {
 		t.Fatalf("release lock: %v", err)
+	}
+}
+
+func TestSQLiteMigrationOwnerLoss(t *testing.T) {
+	// MIG-01 residual: a holder whose lease expires or is replaced by another
+	// owner must fail loudly with ErrLockLost on VerifyAndRenew and Release,
+	// without deleting the new owner's row.
+	dbPath := filepath.Join(t.TempDir(), "owner_loss.db")
+	db := openFileSQLite(t, dbPath)
+	defer db.Close()
+
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer conn.Close()
+
+	handle, err := migrate.SQLiteDialect{}.AcquireManagedLock(context.Background(), conn, migrate.DefaultTable)
+	if err != nil {
+		t.Fatalf("AcquireManagedLock: %v", err)
+	}
+
+	// Verify active handle renews cleanly while still owned.
+	if err := handle.VerifyAndRenew(context.Background()); err != nil {
+		t.Fatalf("VerifyAndRenew while owned: %v", err)
+	}
+
+	// Simulate lease expiry + takeover by another process.
+	future := time.Now().UTC().Add(10 * time.Minute).UnixNano()
+	if _, err := conn.ExecContext(context.Background(),
+		`UPDATE "velsu_migrations_lock" SET owner = 'other-process', expires_at = ? WHERE id = 1`, future); err != nil {
+		t.Fatalf("simulate takeover: %v", err)
+	}
+
+	if err := handle.VerifyAndRenew(context.Background()); !errors.Is(err, migrate.ErrLockLost) {
+		t.Fatalf("expected ErrLockLost on VerifyAndRenew after takeover, got %v", err)
+	}
+	if err := handle.Release(context.Background()); !errors.Is(err, migrate.ErrLockLost) {
+		t.Fatalf("expected ErrLockLost on Release after takeover, got %v", err)
+	}
+
+	// Confirm the new owner's row was NOT deleted.
+	var owner string
+	if err := conn.QueryRowContext(context.Background(), `SELECT owner FROM "velsu_migrations_lock" WHERE id = 1`).Scan(&owner); err != nil {
+		t.Fatalf("read lock owner: %v", err)
+	}
+	if owner != "other-process" {
+		t.Fatalf("stale release clobbered lock owner: got %q, want other-process", owner)
 	}
 }

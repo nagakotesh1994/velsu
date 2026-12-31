@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nagakotesh1994/velsu/pkg/openapi"
 	"github.com/nagakotesh1994/velsu/pkg/response"
@@ -89,6 +90,18 @@ type Config struct {
 	// Raw Authorization and Mcp-Session-Id headers are never hashed as scope.
 	// Per-request HTTP disconnect cancellation always remains active.
 	CancelScope func(ctx context.Context) string
+
+	// Observer optionally records application-layer MCP tool outcomes and latency
+	// (satisfied directly by *telemetry.Collector) so HTTP 200 responses with
+	// isError:true or JSON-RPC errors are observable separately from HTTP status (OBS-04).
+	Observer ToolObserver
+}
+
+// ToolObserver receives bounded MCP tool invocation lifecycle events.
+// *telemetry.Collector implements this interface directly.
+type ToolObserver interface {
+	RecordMCPToolStart()
+	RecordMCPToolEnd(tool, outcome string, dur time.Duration)
 }
 
 func (c *Config) applyDefaults() {
@@ -220,8 +233,62 @@ func collectTools(r router.Registrar) ([]registeredTool, error) {
 		}
 
 		var schema openapi.StandaloneSchema
+		invoker := rt.MCPInvoker
 		if rt.RequestType != nil && rt.RequestType != emptyType {
 			schema = openapi.BuildStandaloneSchema(rt.RequestType)
+			if rt.DisallowUnknownFields && schema.Type == "object" && schema.AdditionalProperties == nil {
+				schema.AdditionalProperties = false
+			}
+			// MCP tool inputSchema must be a JSON object (SEC-05). Wrap non-object
+			// request types (scalars, slices, arrays) under {"value": ...} and unwrap
+			// identically at invocation time.
+			if schema.Type != "object" {
+				inner := &openapi.Schema{
+					Type:                 schema.Type,
+					Format:               schema.Format,
+					Properties:           schema.Properties,
+					Required:             schema.Required,
+					Items:                schema.Items,
+					AdditionalProperties: schema.AdditionalProperties,
+					AnyOf:                schema.AnyOf,
+					Enum:                 schema.Enum,
+					MinLength:            schema.MinLength,
+					MaxLength:            schema.MaxLength,
+					Minimum:              schema.Minimum,
+					Maximum:              schema.Maximum,
+					MinItems:             schema.MinItems,
+					MaxItems:             schema.MaxItems,
+				}
+				defs := schema.Defs
+				schema = openapi.StandaloneSchema{
+					Type: "object",
+					Properties: map[string]*openapi.Schema{
+						"value": inner,
+					},
+					Required:             []string{"value"},
+					AdditionalProperties: false,
+					Defs:                 defs,
+				}
+				baseInvoker := rt.MCPInvoker
+				invoker = func(ctx context.Context, args json.RawMessage) (any, error) {
+					trimmed := bytes.TrimSpace(args)
+					if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+						return nil, response.NewProblemError(http.StatusBadRequest, "INVALID_JSON", "tool arguments object with \"value\" field is required")
+					}
+					var wrapper struct {
+						Value json.RawMessage `json:"value"`
+					}
+					dec := json.NewDecoder(bytes.NewReader(trimmed))
+					dec.DisallowUnknownFields()
+					if err := dec.Decode(&wrapper); err != nil {
+						return nil, response.WrapProblemError(http.StatusBadRequest, "INVALID_JSON", "tool arguments must be an object with a single \"value\" field", err)
+					}
+					if len(bytes.TrimSpace(wrapper.Value)) == 0 {
+						return nil, response.NewProblemError(http.StatusBadRequest, "INVALID_JSON", "tool argument \"value\" is required")
+					}
+					return baseInvoker(ctx, wrapper.Value)
+				}
+			}
 		} else {
 			schema = openapi.StandaloneSchema{
 				Type:       "object",
@@ -235,7 +302,7 @@ func collectTools(r router.Registrar) ([]registeredTool, error) {
 				Description: desc,
 				InputSchema: schema,
 			},
-			invoker: rt.MCPInvoker,
+			invoker: invoker,
 		})
 	}
 	return out, nil
@@ -501,17 +568,32 @@ func (s *server) handleMessage(req *http.Request, data []byte, headerVersion, he
 		return makeRPCResult(rawID, listToolsResult{Tools: s.tools}), true
 
 	case "tools/call":
+		start := time.Now()
 		var params callToolParams
 		if err := json.Unmarshal(rpcReq.Params, &params); err != nil || params.Name == "" {
+			s.observeTool("unknown", "invalid", time.Since(start))
 			return makeRPCError(rawID, errCodeInvalidParams, "invalid tools/call params"), true
 		}
 		if headerName != "" && headerName != params.Name {
+			s.observeTool("unknown", "invalid", time.Since(start))
 			return makeRPCError(rawID, errCodeInvalidRequest, "Mcp-Name header does not match tool name"), true
 		}
 		entry, ok := s.toolMap[params.Name]
 		if !ok {
+			// Collapse unregistered tool names to "unknown" to prevent cardinality blowup.
+			s.observeTool("unknown", "unknown_tool", time.Since(start))
 			return makeRPCError(rawID, errCodeInvalidParams, "unknown tool: "+params.Name), true
 		}
+
+		if s.cfg.Observer != nil {
+			s.cfg.Observer.RecordMCPToolStart()
+		}
+		outcome := "ok"
+		defer func() {
+			if s.cfg.Observer != nil {
+				s.cfg.Observer.RecordMCPToolEnd(params.Name, outcome, time.Since(start))
+			}
+		}()
 
 		// Track (trustedScope, requestID) so notifications/cancelled or HTTP
 		// disconnect aborts only the caller's own in-flight execution.
@@ -519,25 +601,30 @@ func (s *server) handleMessage(req *http.Request, data []byte, headerVersion, he
 		callCtx, cleanup, err := s.cancels.track(req.Context(), scope, rawID)
 		if err != nil {
 			if errors.Is(err, errDuplicateRequestID) {
+				outcome = "invalid"
 				return makeRPCError(rawID, errCodeInvalidRequest, "duplicate active request id"), true
 			}
+			outcome = "internal"
 			return makeRPCError(rawID, -32000, "server busy: too many active requests"), true
 		}
 		defer cleanup()
 
 		if s.cfg.ToolAuthorizer != nil {
 			if err := s.cfg.ToolAuthorizer(callCtx, params.Name); err != nil {
+				outcome = "denied"
 				return s.buildToolError(callCtx, rawID, params.Name, version, normalizeForbiddenError(err)), true
 			}
 		}
 
 		val, err := entry.invoker(callCtx, params.Arguments)
 		if err != nil {
+			outcome = classifyMCPError(err)
 			return s.buildToolError(callCtx, rawID, params.Name, version, err), true
 		}
 
 		raw, err := json.Marshal(val)
 		if err != nil {
+			outcome = "internal"
 			s.logger.ErrorContext(callCtx, "failed to marshal MCP tool result",
 				slog.String("tool", params.Name),
 				slog.Any("error", err),
@@ -567,14 +654,23 @@ func (s *server) handleMessage(req *http.Request, data []byte, headerVersion, he
 }
 
 func resolveVersion(headerVersion, method string, rawParams json.RawMessage) (string, error) {
+	var metaVersion string
 	if len(rawParams) > 0 {
 		var ep envelopeParams
 		if err := json.Unmarshal(rawParams, &ep); err == nil && ep.Meta != nil && ep.Meta.ProtocolVersion != "" {
 			if !isSupportedVersion(ep.Meta.ProtocolVersion) {
 				return "", fmt.Errorf("unsupported protocolVersion %q", ep.Meta.ProtocolVersion)
 			}
-			return ep.Meta.ProtocolVersion, nil
+			metaVersion = ep.Meta.ProtocolVersion
 		}
+	}
+	// Reject contradictory protocol version declarations between HTTP header and
+	// JSON-RPC _meta.protocolVersion (SEC-04).
+	if headerVersion != "" && metaVersion != "" && headerVersion != metaVersion {
+		return "", fmt.Errorf("conflicting protocol versions: header %q != _meta.protocolVersion %q", headerVersion, metaVersion)
+	}
+	if metaVersion != "" {
+		return metaVersion, nil
 	}
 	if headerVersion != "" {
 		return headerVersion, nil
@@ -685,4 +781,33 @@ func normalizeForbiddenError(err error) error {
 		return err
 	}
 	return response.WrapProblemError(http.StatusForbidden, "FORBIDDEN", "access denied", err)
+}
+
+func (s *server) observeTool(tool, outcome string, dur time.Duration) {
+	if s.cfg.Observer == nil {
+		return
+	}
+	s.cfg.Observer.RecordMCPToolStart()
+	s.cfg.Observer.RecordMCPToolEnd(tool, outcome, dur)
+}
+
+func classifyMCPError(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	var pe *response.ProblemError
+	if errors.As(err, &pe) {
+		switch pe.Problem.Status {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return "denied"
+		case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusRequestEntityTooLarge:
+			return "invalid"
+		case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+			return "timeout"
+		}
+	}
+	return "internal"
 }

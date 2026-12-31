@@ -300,20 +300,40 @@ func (g *schemaGenerator) collectStructFields(t reflect.Type, props map[string]*
 			name = jsonName
 		}
 
+		validateTag := field.Tag.Get("validate")
 		fs := g.schemaFor(field.Type)
+		isPtr := field.Type.Kind() == reflect.Ptr
+		hasRequired := hasRequiredRule(validateTag)
+		// Required pointer fields reject nil at runtime, so their schema must
+		// not advertise "null" as accepted (SEC-05).
+		if isPtr && hasRequired {
+			fs = g.schemaFor(field.Type.Elem())
+		}
 		if asString && fs.Ref == "" {
 			fs = &Schema{Type: "string"}
 		}
 
-		validateTag := field.Tag.Get("validate")
-		hasRequired := applyValidateTagToSchema(fs, field.Type, validateTag)
+		applyValidateTagToSchema(fs, field.Type, validateTag)
 		props[name] = fs
 
-		isPtr := field.Type.Kind() == reflect.Ptr
 		if hasRequired || (!omitEmpty && !isPtr) {
 			*required = append(*required, name)
 		}
 	}
+}
+
+func hasRequiredRule(tag string) bool {
+	if tag == "" {
+		return false
+	}
+	for _, raw := range strings.Split(tag, ",") {
+		rule := strings.TrimSpace(raw)
+		name, _, _ := strings.Cut(rule, "=")
+		if name == "required" {
+			return true
+		}
+	}
+	return false
 }
 
 func applyValidateTagToSchema(s *Schema, fieldType reflect.Type, tag string) (hasRequired bool) {

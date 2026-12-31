@@ -3,24 +3,39 @@ package telemetry
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/nagakotesh1994/velsu/pkg/middleware"
+	"github.com/nagakotesh1994/velsu/pkg/router"
 )
 
 type recordingHook struct {
-	starts atomic.Int64
-	ends   atomic.Int64
-	last   RequestInfo
-	mu     sync.Mutex
+	starts  atomic.Int64
+	matches atomic.Int64
+	ends    atomic.Int64
+	matched string
+	last    RequestInfo
+	mu      sync.Mutex
 }
 
 func (h *recordingHook) OnRequestStart(ctx context.Context, method, route string) context.Context {
 	h.starts.Add(1)
 	return ctx
+}
+
+func (h *recordingHook) OnRouteMatched(ctx context.Context, route string) {
+	h.matches.Add(1)
+	h.mu.Lock()
+	h.matched = route
+	h.mu.Unlock()
 }
 
 func (h *recordingHook) OnRequestEnd(ctx context.Context, info RequestInfo) {
@@ -162,5 +177,133 @@ func TestCollectorInformational1xxNotLatched(t *testing.T) {
 	snap := collector.Snapshot()
 	if len(snap.ByRoute) != 1 || snap.ByRoute[0].Status2xx != 1 {
 		t.Fatalf("expected 103 interim header not to prevent recording 201 2xx, got %+v", snap.ByRoute)
+	}
+}
+
+func TestTelemetryRouteAcrossContextCloneAndMatchHook(t *testing.T) {
+	// OBS-01 & OBS-02: canonical route identity must be delivered to
+	// OnRouteMatched at dispatch and survive inner r.WithContext clones.
+	hook := &recordingHook{}
+	collector := New(hook)
+
+	r := router.New()
+	r.Use(
+		collector.Middleware(),
+		middleware.RequestID(), // clones request via r.WithContext(...)
+	)
+	var seenInHandler string
+	r.Get("/users/{id}", func(w http.ResponseWriter, req *http.Request) {
+		seenInHandler = middleware.RoutePatternFromContext(req.Context())
+		w.WriteHeader(http.StatusOK)
+	})
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/users/abc-42", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got status %d, want 200", rec.Code)
+	}
+	if seenInHandler != "/users/{id}" {
+		t.Fatalf("expected handler scope route /users/{id}, got %q", seenInHandler)
+	}
+	hook.mu.Lock()
+	matched, lastRoute := hook.matched, hook.last.Route
+	hook.mu.Unlock()
+	if hook.matches.Load() != 1 || matched != "/users/{id}" {
+		t.Fatalf("expected OnRouteMatched(/users/{id}) once, got count=%d route=%q", hook.matches.Load(), matched)
+	}
+	if lastRoute != "/users/{id}" {
+		t.Fatalf("expected OnRequestEnd route /users/{id}, got %q", lastRoute)
+	}
+	snap := collector.Snapshot()
+	if len(snap.ByRoute) != 1 || snap.ByRoute[0].Route != "/users/{id}" {
+		t.Fatalf("OBS-02 regression: expected /users/{id} in metrics, got %+v", snap.ByRoute)
+	}
+}
+
+func TestTelemetryPanicAllOrders(t *testing.T) {
+	// OBS-03: panics must be recorded accurately exactly once regardless of
+	// whether Recover wraps Collector or Collector wraps Recover.
+	silentLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	for _, order := range []string{"recover_outside", "collector_outside"} {
+		t.Run(order, func(t *testing.T) {
+			hook := &recordingHook{}
+			collector := New(hook)
+			r := router.New()
+			if order == "recover_outside" {
+				r.Use(middleware.Recover(silentLogger), collector.Middleware())
+			} else {
+				r.Use(collector.Middleware(), middleware.Recover(silentLogger))
+			}
+			r.Get("/boom", func(w http.ResponseWriter, req *http.Request) {
+				panic("boom")
+			})
+
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/boom", nil))
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("got status %d, want 500", rec.Code)
+			}
+			snap := collector.Snapshot()
+			if snap.TotalRequests != 1 || snap.TotalErrors != 1 || snap.InFlight != 0 {
+				t.Fatalf("OBS-03 regression (%s): got requests=%d errors=%d inFlight=%d",
+					order, snap.TotalRequests, snap.TotalErrors, snap.InFlight)
+			}
+			if hook.starts.Load() != 1 || hook.ends.Load() != 1 {
+				t.Fatalf("expected hook start/end 1/1, got %d/%d", hook.starts.Load(), hook.ends.Load())
+			}
+			if len(snap.ByRoute) != 1 || snap.ByRoute[0].Status5xx != 1 || snap.ByRoute[0].Route != "/boom" {
+				t.Fatalf("unexpected ByRoute: %+v", snap.ByRoute)
+			}
+		})
+	}
+
+	t.Run("ErrAbortHandler is re-panicked and still counted", func(t *testing.T) {
+		collector := New()
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /abort", func(w http.ResponseWriter, req *http.Request) {
+			panic(http.ErrAbortHandler)
+		})
+		h := collector.Middleware()(mux)
+		var gotPanic any
+		func() {
+			defer func() { gotPanic = recover() }()
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/abort", nil))
+		}()
+		if gotPanic != http.ErrAbortHandler {
+			t.Fatalf("expected ErrAbortHandler re-panicked, got %v", gotPanic)
+		}
+		if snap := collector.Snapshot(); snap.TotalRequests != 1 || snap.InFlight != 0 {
+			t.Fatalf("unexpected abort snapshot: %+v", snap)
+		}
+	})
+}
+
+func TestTelemetryMCPMetricsExposition(t *testing.T) {
+	// OBS-04: MCP tool metrics expose bounded outcomes separately from HTTP 2xx.
+	c := New()
+	c.RecordMCPToolStart()
+	c.RecordMCPToolEnd("create_order", "ok", 10*time.Millisecond)
+	c.RecordMCPToolStart()
+	c.RecordMCPToolEnd("create_order", "internal", 25*time.Millisecond)
+	c.RecordMCPToolStart()
+	c.RecordMCPToolEnd("unknown", "unknown_tool", time.Millisecond)
+
+	snap := c.Snapshot()
+	if snap.MCPInFlight != 0 || snap.MCPTotalCalls != 3 || snap.MCPTotalErrors != 2 {
+		t.Fatalf("unexpected MCP snapshot: %+v", snap)
+	}
+	rec := httptest.NewRecorder()
+	c.MetricsHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		`velsu_mcp_tool_in_flight 0`,
+		`velsu_mcp_tool_calls_total{tool="create_order",outcome="ok"} 1`,
+		`velsu_mcp_tool_calls_total{tool="create_order",outcome="internal"} 1`,
+		`velsu_mcp_tool_calls_total{tool="unknown",outcome="unknown_tool"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, body)
+		}
 	}
 }

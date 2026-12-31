@@ -5,6 +5,7 @@ package migrate
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -254,21 +255,42 @@ func (r *Runner) Register(m Migration) error {
 
 // withLockedConn acquires a dedicated *sql.Conn and dialect advisory lock,
 // guarantees unlock and conn.Close run via defer on that exact same connection,
-// and joins any unlock error without masking the original callback error.
-func (r *Runner) withLockedConn(ctx context.Context, fn func(conn *sql.Conn) error) (retErr error) {
+// joins any unlock/close error without masking the original callback error, and
+// discards the physical connection via driver.ErrBadConn if foreign-key
+// restoration failed (MIG-03).
+func (r *Runner) withLockedConn(ctx context.Context, fn func(conn *sql.Conn, lock LockHandle) error) (retErr error) {
 	conn, err := r.db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("migrate: acquire database connection: %w", err)
 	}
 	defer func() {
-		if closeErr := conn.Close(); closeErr != nil {
+		if errors.Is(retErr, ErrForeignKeyRestoreFailed) {
+			// Force database/sql to discard the physical connection rather than
+			// returning a session whose FK check state could not be restored.
+			_ = conn.Raw(func(any) error {
+				return driver.ErrBadConn
+			})
+		}
+		if closeErr := conn.Close(); closeErr != nil && !errors.Is(closeErr, driver.ErrBadConn) {
 			retErr = errors.Join(retErr, fmt.Errorf("migrate: close database connection: %w", closeErr))
 		}
 	}()
 
-	release, err := r.dialect.AcquireLock(ctx, conn, r.table)
-	if err != nil {
-		return err
+	var (
+		handle  LockHandle
+		release func(context.Context) error
+	)
+	if owner, ok := r.dialect.(LockOwner); ok {
+		handle, err = owner.AcquireManagedLock(ctx, conn, r.table)
+		if err != nil {
+			return err
+		}
+		release = handle.Release
+	} else {
+		release, err = r.dialect.AcquireLock(ctx, conn, r.table)
+		if err != nil {
+			return err
+		}
 	}
 	defer func() {
 		// Use a fresh context with timeout so unlock still runs if ctx was canceled.
@@ -279,7 +301,24 @@ func (r *Runner) withLockedConn(ctx context.Context, fn func(conn *sql.Conn) err
 		}
 	}()
 
-	return fn(conn)
+	return fn(conn, handle)
+}
+
+func verifyLockHandle(ctx context.Context, lock LockHandle) error {
+	if lock == nil {
+		return nil
+	}
+	return lock.VerifyAndRenew(ctx)
+}
+
+func verifyLockInTx(ctx context.Context, tx *sql.Tx, lock LockHandle) error {
+	if lock == nil {
+		return nil
+	}
+	if sq, ok := lock.(*sqliteLockHandle); ok {
+		return sq.verifyAndRenewExec(ctx, tx)
+	}
+	return lock.VerifyAndRenew(ctx)
 }
 
 func (r *Runner) ensureTable(ctx context.Context, conn *sql.Conn) error {
@@ -335,9 +374,9 @@ func parseAppliedTime(raw any) time.Time {
 func (r *Runner) Up(ctx context.Context, opts UpOptions) ([]Action, error) {
 	var actions []Action
 
-	err := r.withLockedConn(ctx, func(conn *sql.Conn) error {
+	err := r.withLockedConn(ctx, func(conn *sql.Conn, lock LockHandle) error {
 		var upErr error
-		actions, upErr = r.upLocked(ctx, conn, opts)
+		actions, upErr = r.upLocked(ctx, conn, lock, opts)
 		return upErr
 	})
 	if err != nil {
@@ -354,9 +393,12 @@ func (r *Runner) Up(ctx context.Context, opts UpOptions) ([]Action, error) {
 
 // upLocked executes pending migrations on conn while the caller holds the
 // migration exclusivity lock on that same connection.
-func (r *Runner) upLocked(ctx context.Context, conn *sql.Conn, opts UpOptions) ([]Action, error) {
+func (r *Runner) upLocked(ctx context.Context, conn *sql.Conn, lock LockHandle, opts UpOptions) ([]Action, error) {
 	var actions []Action
 	if !opts.DryRun {
+		if err := verifyLockHandle(ctx, lock); err != nil {
+			return nil, err
+		}
 		if err := r.ensureTable(ctx, conn); err != nil {
 			return nil, err
 		}
@@ -399,6 +441,10 @@ func (r *Runner) upLocked(ctx context.Context, conn *sql.Conn, opts UpOptions) (
 			continue
 		}
 
+		if err := verifyLockHandle(ctx, lock); err != nil {
+			return actions, err
+		}
+
 		if !r.dialect.SupportsTransactionalDDL() && !m.NoTransaction {
 			r.logger.WarnContext(ctx, "dialect implicitly commits DDL; partial failures may require manual recovery",
 				slog.String("dialect", r.dialect.Name()),
@@ -413,7 +459,7 @@ func (r *Runner) upLocked(ctx context.Context, conn *sql.Conn, opts UpOptions) (
 			)
 		}
 
-		if err := r.execUp(ctx, conn, m, nextBatch); err != nil {
+		if err := r.execUp(ctx, conn, lock, m, nextBatch); err != nil {
 			return actions, err
 		}
 		actions = append(actions, action)
@@ -425,8 +471,12 @@ func (r *Runner) fetchAppliedOrEmpty(ctx context.Context, conn *sql.Conn, dryRun
 	if dryRun {
 		rows, err := conn.QueryContext(ctx, r.dialect.SelectAppliedSQL(r.table))
 		if err != nil {
-			// During dry-run, table may not exist yet — treat as no applied migrations.
-			return nil, nil
+			// Only treat an actual missing tracking table as empty history (MIG-04).
+			// Permission denied, connection failures, cancellations, etc. must propagate.
+			if isMissingTableError(r.dialect.Name(), err) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("migrate: query applied migrations: %w", err)
 		}
 		defer rows.Close()
 		var applied []AppliedRecord
@@ -450,6 +500,31 @@ func (r *Runner) fetchAppliedOrEmpty(ctx context.Context, conn *sql.Conn, dryRun
 	return r.fetchApplied(ctx, conn)
 }
 
+func isMissingTableError(dialectName string, err error) bool {
+	if err == nil {
+		return false
+	}
+	// Check structured SQLSTATE when exposed by a driver (e.g. pgx / lib/pq).
+	type sqlStateErr interface {
+		SQLState() string
+	}
+	var st sqlStateErr
+	if errors.As(err, &st) && st.SQLState() == "42P01" {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	switch dialectName {
+	case "sqlite":
+		return strings.Contains(msg, "no such table")
+	case "postgres":
+		return strings.Contains(msg, "42p01") || (strings.Contains(msg, "relation ") && strings.Contains(msg, "does not exist"))
+	case "mysql":
+		return strings.Contains(msg, "error 1146") || (strings.Contains(msg, "table ") && strings.Contains(msg, "doesn't exist"))
+	default:
+		return strings.Contains(msg, "no such table")
+	}
+}
+
 func (r *Runner) checkChecksums(applied map[string]AppliedRecord) error {
 	if r.allowModifiedChecksum {
 		return nil
@@ -467,7 +542,7 @@ func (r *Runner) checkChecksums(applied map[string]AppliedRecord) error {
 	return nil
 }
 
-func (r *Runner) execUp(ctx context.Context, conn *sql.Conn, m Migration, batch int) error {
+func (r *Runner) execUp(ctx context.Context, conn *sql.Conn, lock LockHandle, m Migration, batch int) error {
 	appliedAt := r.now().UTC()
 	var tsArg any = appliedAt
 	if r.dialect.Name() == "sqlite" {
@@ -478,6 +553,9 @@ func (r *Runner) execUp(ctx context.Context, conn *sql.Conn, m Migration, batch 
 	if !useTx {
 		if err := runMigrationCode(ctx, conn, m, true); err != nil {
 			return fmt.Errorf("migrate: apply %s_%s failed (NoTransaction): %w", m.Version, m.Name, err)
+		}
+		if err := verifyLockHandle(ctx, lock); err != nil {
+			return err
 		}
 		if _, err := conn.ExecContext(ctx, r.dialect.InsertAppliedSQL(r.table), m.Version, m.Name, batch, m.Checksum, tsArg); err != nil {
 			return fmt.Errorf("migrate: record %s_%s failed: %w", m.Version, m.Name, err)
@@ -492,6 +570,10 @@ func (r *Runner) execUp(ctx context.Context, conn *sql.Conn, m Migration, batch 
 	if err := runMigrationCode(ctx, tx, m, true); err != nil {
 		rbErr := tx.Rollback()
 		return errors.Join(fmt.Errorf("migrate: apply %s_%s failed: %w", m.Version, m.Name, err), rbErr)
+	}
+	if err := verifyLockInTx(ctx, tx, lock); err != nil {
+		rbErr := tx.Rollback()
+		return errors.Join(err, rbErr)
 	}
 	if _, err := tx.ExecContext(ctx, r.dialect.InsertAppliedSQL(r.table), m.Version, m.Name, batch, m.Checksum, tsArg); err != nil {
 		rbErr := tx.Rollback()
@@ -576,8 +658,11 @@ func (r *Runner) Rollback(ctx context.Context, opts RollbackOptions) ([]Action, 
 	}
 
 	var actions []Action
-	err := r.withLockedConn(ctx, func(conn *sql.Conn) error {
+	err := r.withLockedConn(ctx, func(conn *sql.Conn, lock LockHandle) error {
 		if !opts.DryRun {
+			if err := verifyLockHandle(ctx, lock); err != nil {
+				return err
+			}
 			if err := r.ensureTable(ctx, conn); err != nil {
 				return err
 			}
@@ -641,7 +726,10 @@ func (r *Runner) Rollback(ctx context.Context, opts RollbackOptions) ([]Action, 
 				continue
 			}
 
-			if err := r.execDown(ctx, conn, m); err != nil {
+			if err := verifyLockHandle(ctx, lock); err != nil {
+				return err
+			}
+			if err := r.execDown(ctx, conn, lock, m); err != nil {
 				return err
 			}
 			actions = append(actions, action)
@@ -651,11 +739,14 @@ func (r *Runner) Rollback(ctx context.Context, opts RollbackOptions) ([]Action, 
 	return actions, err
 }
 
-func (r *Runner) execDown(ctx context.Context, conn *sql.Conn, m Migration) error {
+func (r *Runner) execDown(ctx context.Context, conn *sql.Conn, lock LockHandle, m Migration) error {
 	useTx := !m.NoTransaction && r.dialect.SupportsTransactionalDDL()
 	if !useTx {
 		if err := runMigrationCode(ctx, conn, m, false); err != nil {
 			return fmt.Errorf("migrate: rollback %s_%s failed (NoTransaction): %w", m.Version, m.Name, err)
+		}
+		if err := verifyLockHandle(ctx, lock); err != nil {
+			return err
 		}
 		if _, err := conn.ExecContext(ctx, r.dialect.DeleteAppliedSQL(r.table), m.Version); err != nil {
 			return fmt.Errorf("migrate: delete tracking record %s_%s failed: %w", m.Version, m.Name, err)
@@ -670,6 +761,10 @@ func (r *Runner) execDown(ctx context.Context, conn *sql.Conn, m Migration) erro
 	if err := runMigrationCode(ctx, tx, m, false); err != nil {
 		rbErr := tx.Rollback()
 		return errors.Join(fmt.Errorf("migrate: rollback %s_%s failed: %w", m.Version, m.Name, err), rbErr)
+	}
+	if err := verifyLockInTx(ctx, tx, lock); err != nil {
+		rbErr := tx.Rollback()
+		return errors.Join(err, rbErr)
 	}
 	if _, err := tx.ExecContext(ctx, r.dialect.DeleteAppliedSQL(r.table), m.Version); err != nil {
 		rbErr := tx.Rollback()
@@ -699,16 +794,25 @@ func (r *Runner) Fresh(ctx context.Context, opts FreshOptions) ([]Action, error)
 	}
 
 	var actions []Action
-	err := r.withLockedConn(ctx, func(conn *sql.Conn) error {
+	err := r.withLockedConn(ctx, func(conn *sql.Conn, lock LockHandle) error {
+		if err := verifyLockHandle(ctx, lock); err != nil {
+			return err
+		}
 		if err := r.dialect.DropAllObjects(ctx, conn, r.table); err != nil {
 			return err
 		}
+		if err := verifyLockHandle(ctx, lock); err != nil {
+			return err
+		}
 		var upErr error
-		actions, upErr = r.upLocked(ctx, conn, UpOptions{DryRun: false})
+		actions, upErr = r.upLocked(ctx, conn, lock, UpOptions{DryRun: false})
 		if upErr != nil {
 			return upErr
 		}
 		if opts.Seed && r.seed != nil {
+			if err := verifyLockHandle(ctx, lock); err != nil {
+				return err
+			}
 			if err := r.seed(ctx, r.db); err != nil {
 				return fmt.Errorf("migrate: seed failed: %w", err)
 			}

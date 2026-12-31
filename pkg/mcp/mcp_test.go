@@ -13,6 +13,7 @@ import (
 	"github.com/nagakotesh1994/velsu/pkg/middleware"
 	"github.com/nagakotesh1994/velsu/pkg/response"
 	"github.com/nagakotesh1994/velsu/pkg/router"
+	"github.com/nagakotesh1994/velsu/pkg/telemetry"
 )
 
 func TestMCPProtocolAndToolReuse(t *testing.T) {
@@ -998,5 +999,115 @@ func TestDuplicateActiveMCPID(t *testing.T) {
 	cleanupNew()
 	if reg.len() != 0 {
 		t.Fatalf("expected registry empty after new cleanup; len=%d", reg.len())
+	}
+}
+
+func TestVersionConflictRejected(t *testing.T) {
+	// SEC-04: contradictory HTTP header and _meta.protocolVersion must be rejected.
+	r := router.New()
+	Register(r, Config{Name: "sec04-test", Version: "1.0.0"})
+
+	req := httptest.NewRequest(http.MethodPost, DefaultPath, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"protocolVersion":"2026-07-28"}}}`))
+	req.Header.Set(HeaderProtocolVersion, ProtocolVersion20250326)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `-32602`) || !strings.Contains(rec.Body.String(), "conflicting protocol versions") {
+		t.Fatalf("expected -32602 conflicting protocol versions error, got %s", rec.Body.String())
+	}
+}
+
+func TestMCPObjectInputSchema(t *testing.T) {
+	// SEC-05: non-object request types exposed as MCP tools must advertise an
+	// object inputSchema and wrap/unwrap {"value": ...} consistently.
+	r := router.New()
+	router.HandleTyped(r, "POST /double", func(ctx context.Context, n int) (int, error) {
+		return n * 2, nil
+	}, router.WithMCPTool("double_int", "Doubles an integer"))
+	Register(r, Config{Name: "sec05-test", Version: "1.0.0"})
+
+	tools := ListTools(r)
+	if len(tools) != 1 || tools[0].InputSchema.Type != "object" {
+		t.Fatalf("expected object inputSchema wrapper, got %+v", tools)
+	}
+	valSchema := tools[0].InputSchema.Properties["value"]
+	if valSchema == nil || valSchema.Type != "integer" {
+		t.Fatalf("expected properties.value integer schema, got %+v", tools[0].InputSchema)
+	}
+
+	okRec := httptest.NewRecorder()
+	r.ServeHTTP(okRec, httptest.NewRequest(http.MethodPost, DefaultPath, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"double_int","arguments":{"value":21}}}`)))
+	if !strings.Contains(okRec.Body.String(), `"isError":false`) || !strings.Contains(okRec.Body.String(), "42") {
+		t.Fatalf("expected wrapped call to return 42, got %s", okRec.Body.String())
+	}
+
+	badRec := httptest.NewRecorder()
+	r.ServeHTTP(badRec, httptest.NewRequest(http.MethodPost, DefaultPath, strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"double_int","arguments":21}}`)))
+	if !strings.Contains(badRec.Body.String(), `"isError":true`) {
+		t.Fatalf("expected unwrapped primitive call to fail, got %s", badRec.Body.String())
+	}
+}
+
+func TestTelemetryMCPApplicationFailure(t *testing.T) {
+	// OBS-04: MCP returning HTTP 200 with isError:true or JSON-RPC error must be
+	// tracked accurately as application-layer failures separate from HTTP 2xx.
+	type reqT struct {
+		Mode string `json:"mode" validate:"required,oneof=ok fail"`
+	}
+	collector := telemetry.New()
+	r := router.New()
+	r.Use(collector.Middleware())
+
+	router.HandleTyped(r, "POST /op", func(ctx context.Context, req reqT) (map[string]string, error) {
+		if req.Mode == "fail" {
+			return nil, errors.New("boom")
+		}
+		return map[string]string{"ok": "yes"}, nil
+	}, router.WithMCPTool("do_op", "Do operation"), router.WithAllowPublicMCP())
+
+	Register(r, Config{
+		Name:     "obs04-test",
+		Version:  "1.0.0",
+		Observer: collector,
+		ToolAuthorizer: func(ctx context.Context, toolName string) error {
+			if toolName == "denied_op" {
+				return errors.New("nope")
+			}
+			return nil
+		},
+	})
+	router.HandleTyped(r, "POST /denied", func(ctx context.Context, _ router.Empty) (router.Empty, error) {
+		return router.Empty{}, nil
+	}, router.WithMCPTool("denied_op", "Denied operation"), router.WithAllowPublicMCP())
+
+	calls := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"do_op","arguments":{"mode":"ok"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"do_op","arguments":{"mode":"invalid"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"do_op","arguments":{"mode":"fail"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"denied_op"}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"attacker_random_9999"}}`,
+	}
+	for _, body := range calls {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, DefaultPath, strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected HTTP 200 transport status, got %d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+
+	snap := collector.Snapshot()
+	if snap.TotalRequests != 5 || snap.TotalErrors != 0 {
+		t.Fatalf("expected HTTP layer 5 requests / 0 5xx errors, got %+v", snap)
+	}
+	if snap.MCPInFlight != 0 || snap.MCPTotalCalls != 5 || snap.MCPTotalErrors != 4 {
+		t.Fatalf("OBS-04 regression: expected MCP 5 calls / 4 errors / 0 in-flight, got %+v", snap)
+	}
+	gotOutcomes := map[string]uint64{}
+	for _, tm := range snap.MCPByTool {
+		gotOutcomes[tm.Tool+":"+tm.Outcome] = tm.Calls
+	}
+	for _, want := range []string{"do_op:ok", "do_op:invalid", "do_op:internal", "denied_op:denied", "unknown:unknown_tool"} {
+		if gotOutcomes[want] != 1 {
+			t.Fatalf("expected %s=1, got %+v", want, gotOutcomes)
+		}
 	}
 }
