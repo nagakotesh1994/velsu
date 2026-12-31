@@ -258,6 +258,8 @@ func collectTools(r router.Registrar) ([]registeredTool, error) {
 					Maximum:              schema.Maximum,
 					MinItems:             schema.MinItems,
 					MaxItems:             schema.MaxItems,
+					MinProperties:        schema.MinProperties,
+					MaxProperties:        schema.MaxProperties,
 				}
 				defs := schema.Defs
 				schema = openapi.StandaloneSchema{

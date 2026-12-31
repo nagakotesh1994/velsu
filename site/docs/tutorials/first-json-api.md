@@ -9,7 +9,7 @@ A minimal, production-safe JSON API with `GET /healthz`, `GET /api/v1/items/{id}
 
 ## Prerequisites
 
-- Go `1.24+` installed (`go version`).
+- Go `1.26+` installed (`go version`).
 - A new project initialized with `go get github.com/nagakotesh1994/velsu`.
 
 ## Complete Working Code

@@ -4,6 +4,11 @@ All notable changes to **Velsu** (`github.com/nagakotesh1994/velsu`) are documen
 
 ## Unreleased (`v0.1.0-alpha` candidate)
 
+### Validation, schemas and readiness
+- Numeric `oneof` checks compare values using the field's numeric type. Large unsigned choices remain JSON numbers in generated schemas.
+- OpenAPI and MCP schemas encode floating-point bounds as valid JSON and include map size constraints.
+- Readiness rechecks startup and drain state after dependency checks. **Compatibility change** — duplicate health check names now panic during registration to prevent one result from hiding another.
+
 ### Breaking / Compatibility Changes (`H-05`)
 - **Minimum Go version raised (`go 1.24` → `go 1.26`):** Root `go.mod` and `integrations/mcpsdk/go.mod` now require Go `1.26+`, matching the CI matrix (`1.26` and `1.27`). Go `1.24` reached EOL in February 2026.
 - **`openapi.Schema.Minimum` / `Maximum` type (`*float64` → `*json.Number`):** Preserves exact 64-bit signed/unsigned integer bounds in generated OpenAPI 3.1 and MCP schemas without `float64` rounding (`R-02`). Callers constructing `openapi.Schema` literals manually should switch to `*json.Number`.

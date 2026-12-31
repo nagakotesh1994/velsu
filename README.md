@@ -4,6 +4,12 @@ A lightweight, reusable, zero-dependency, AI-native Go API framework built direc
 
 Named after Lord Kartikeya's *Shakti Vel* spear—focused, fast, and minimal.
 
+## Upgrading from an earlier commit
+
+**Use unique health check names.** Registering the same name twice in one registry now panics. Readiness also returns HTTP 503 if draining starts during a check.
+
+Numeric `oneof` rules now compare values. Refresh generated clients and cached MCP schemas to pick up corrected float bounds, unsigned enum values and map size limits. See the [upgrade notes](site/docs/upgrade-notes.md) and [changelog](CHANGELOG.md).
+
 ## Features
 
 - **Zero third-party dependencies** — core `go.mod` uses only the Go standard library (`net/http`, `database/sql`, `io/fs`, `embed`, `log/slog`, `encoding/json`, `reflect`, `crypto/rand`, `crypto/sha256`, `flag`). External drivers and SDK tests live in separate modules under `integrations/`.

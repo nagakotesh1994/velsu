@@ -13,7 +13,7 @@ Velsu pairs a zero-dependency struct-tag validator (`pkg/validate`) with **RFC 9
 | `omitempty` | Any | Skips remaining rules when empty/zero |
 | `min=<n>` | `string`, `slice`, `array`, `map`, `int*`, `uint*`, `float*` | Unicode rune count (`string`), length (`slice`/`array`/`map`), or exact numeric lower bound (`int64`/`uint64` — no `float64` precision loss) |
 | `max=<n>` | Same as `min` | Exact upper bound |
-| `oneof=<a b c>` | `string`, `int*`, `uint*`, `float*` | Space-separated allowed values |
+| `oneof=<a b c>` | `string`, `int*`, `uint*`, `float*` | Space-separated choices. Numeric fields compare by value, so `1.0` matches `1` on a float field. |
 | `email` | `string` | Validates via `net/mail.ParseAddress`, requiring exact match and a domain containing `.` |
 | `url` | `string` | Requires `http` or `https` scheme and non-empty host |
 

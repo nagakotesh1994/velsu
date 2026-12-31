@@ -68,6 +68,7 @@ func New(logger *slog.Logger) *Registry {
 
 // Register adds a named dependency check. If required is true, failure causes
 // /readyz to return HTTP 503. Non-positive timeout defaults to 2s.
+// Register panics if another check already uses name.
 func (r *Registry) Register(name string, required bool, timeout time.Duration, fn CheckFunc) {
 	if name == "" || fn == nil {
 		return
@@ -77,6 +78,11 @@ func (r *Registry) Register(name string, required bool, timeout time.Duration, f
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for _, check := range r.checks {
+		if check.name == name {
+			panic("health: duplicate check name: " + name)
+		}
+	}
 	r.checks = append(r.checks, registeredCheck{
 		name:     name,
 		required: required,
@@ -127,12 +133,18 @@ func (r *Registry) StartupHandler() http.HandlerFunc {
 // included in HTTP responses or default failure logs to prevent leaking secrets (H-03).
 func (r *Registry) ReadyHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		if !r.started.Load() {
-			writeJSON(w, r.logger, req.Context(), http.StatusServiceUnavailable, Response{Status: "starting"})
-			return
+		writeUnavailable := func() bool {
+			status := "starting"
+			if r.started.Load() {
+				if !r.draining.Load() {
+					return false
+				}
+				status = "draining"
+			}
+			writeJSON(w, r.logger, req.Context(), http.StatusServiceUnavailable, Response{Status: status})
+			return true
 		}
-		if r.draining.Load() {
-			writeJSON(w, r.logger, req.Context(), http.StatusServiceUnavailable, Response{Status: "draining"})
+		if writeUnavailable() {
 			return
 		}
 
@@ -188,6 +200,10 @@ func (r *Registry) ReadyHandler() http.HandlerFunc {
 			}
 		}
 
+		// A dependency check may have overlapped a shutdown or startup reset.
+		if writeUnavailable() {
+			return
+		}
 		if !allOK {
 			writeJSON(w, r.logger, req.Context(), http.StatusServiceUnavailable, Response{
 				Status: "not_ready",

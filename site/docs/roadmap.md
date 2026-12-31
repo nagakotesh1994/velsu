@@ -7,6 +7,8 @@ Velsu evolves strictly one verified phase at a time while preserving **0 externa
 
 ## Implemented Now
 
+Velsu requires Go 1.26 or newer. Health probes, latency histograms, database pool metrics and MCP input wrapping are available. See the [upgrade notes](upgrade-notes.md) for changes to readiness, validation and generated schemas.
+
 ### Core & Hardening (Committed at `97234ac`, CI Green with `-race`)
 - **Core engine:** `velsu.New()`, `App` with timeouts & graceful shutdown, `pkg/router` (`ServeMux` wrapper, isolated nested groups, `HandleTyped[Req, Res]`, `defer` mutex unlock, `Freeze()` lifecycle).
 - **Middleware & responses:** `Chain`, `RequestID`, `slog` `Logger`, `Recover` (`http.ErrAbortHandler` passthrough), spec-safe `CORS`, 1xx-safe `statusWriter`, buffered `JSON`, RFC 9457 Problem Details (`422` structured field errors), and deadline-safe SSE streaming (`NewSSE`, `StreamSSE`).
@@ -30,10 +32,9 @@ Velsu evolves strictly one verified phase at a time while preserving **0 externa
 The items below do **not** exist in the repository yet. Do not depend on them until implemented and documented.
 :::
 
-1. **Go `go.mod` minimum bump:** CI now runs Go `1.26` & `1.27`; evaluate moving root `go.mod` from `go 1.24` (EOL Feb 2026) to `go 1.26`.
-2. **Extended Observability (`OBS-05`–`12`):** Latency histograms, `pkg/health` (`livez`/`readyz`/`startupz`), log/trace redaction policy, bounded async hook queues, runtime/DB pool metrics, and optional `integrations/observability-otel`.
-2. **Unified Contract Engine & Binding (`pkg/contract`, `pkg/binding`):** Compile contracts once at registration to remove hot-path reflection and support path/query/header/cookie/JSON/multipart binding, expanded validation (`uuid`, `ip`, regex `pattern`, conditional required, cross-field rules), full OpenAPI 3.1 parity (security schemes, auto 400/413/422 responses, primitive/collection MCP object-schema wrapping), and `Fuzz*` tests.
+1. **Extended Observability (`OBS-05`–`12`):** Log/trace redaction policy, bounded async hook queues, runtime metrics, and optional `integrations/observability-otel`.
+2. **Unified Contract Engine & Binding (`pkg/contract`, `pkg/binding`):** Compile contracts once at registration to remove hot-path reflection and support path/query/header/cookie/JSON/multipart binding, expanded validation (`uuid`, `ip`, regex `pattern`, conditional required, cross-field rules), full OpenAPI 3.1 parity (security schemes, auto 400/413/422 responses), and additional fuzz tests.
 3. **MCP Extensions & Zero-Dep AI SDK (`pkg/mcp`, `pkg/ai`, `pkg/aitest`):** Resources, URI templates, prompts, SSE progress notifications, pagination, `stdio` transport, provider-agnostic AI REST adapters, structured output, signed human-in-the-loop approvals, and fake test harnesses.
-4. **App Core Subsystems (Zero-Dep Stdlib):** `pkg/config`, `pkg/tasks`, `pkg/events`, `pkg/auth` (RBAC policies/gates, rate limiter with IPv6 `/64` grouping, audit logging), `pkg/cache`, `pkg/storage`, `pkg/queue`, `pkg/workflow`, `pkg/schedule`, `pkg/notify`, `pkg/lang`, `pkg/health`.
+4. **App Core Subsystems (Zero-Dep Stdlib):** `pkg/config`, `pkg/tasks`, `pkg/events`, `pkg/auth` (RBAC policies/gates, rate limiter with IPv6 `/64` grouping, audit logging), `pkg/cache`, `pkg/storage`, `pkg/queue`, `pkg/workflow`, `pkg/schedule`, `pkg/notify`, `pkg/lang`.
 5. **External Integration Modules (`integrations/*/go.mod`):** `db` (Postgres/MySQL/SQLite/MongoDB), `valkey`, `storage-s3`, `auth-crypto`, `realtime`, `notify-smtp`, `inertia`, `otel`.
-6. **Production & v1.0 Release Gate:** Cross-framework `benchmarks/` module, Windows + Linux CI matrix (running `integrations/*` and `govulncheck`), `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `v1.0.0` tag.
+6. **Production & v1.0 Release Gate:** Cross-framework `benchmarks/` module, Windows + Linux CI matrix (running `integrations/*` and `govulncheck`), `CONTRIBUTING.md`, and `v1.0.0` tag.

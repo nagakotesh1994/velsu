@@ -9,7 +9,7 @@ Timestamped SQL migrations created with `cmd/velsu` and executed inside your com
 
 ## Prerequisites
 
-- Go `1.24+`.
+- Go `1.26+`.
 - In your own **app repo** (not Velsu core): `github.com/jackc/pgx/v5/stdlib` (PostgreSQL) or `modernc.org/sqlite` (pure-Go SQLite).
 
 ## Step 1: Generate a Migration File

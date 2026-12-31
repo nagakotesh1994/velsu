@@ -488,26 +488,23 @@ func checkOneOf(fv reflect.Value, path, param string, errs *[]FieldError) {
 		return
 	}
 
-	var got string
-	switch v.Kind() {
-	case reflect.String:
-		got = v.String()
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		got = strconv.FormatInt(v.Int(), 10)
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		got = strconv.FormatUint(v.Uint(), 10)
-	case reflect.Float32, reflect.Float64:
-		got = strconv.FormatFloat(v.Float(), 'f', -1, 64)
-	default:
-		*errs = append(*errs, FieldError{
-			Field:   path,
-			Rule:    "oneof",
-			Message: fmt.Sprintf("rule \"oneof\" is not supported on %s fields", v.Kind()),
-		})
-		return
-	}
-
-	if !slices.Contains(allowed, got) {
+	matches := slices.ContainsFunc(allowed, func(choice string) bool {
+		switch v.Kind() {
+		case reflect.String:
+			return v.String() == choice
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			n, err := strconv.ParseInt(choice, 10, 64)
+			return err == nil && v.Int() == n
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+			n, err := strconv.ParseUint(choice, 10, 64)
+			return err == nil && v.Uint() == n
+		case reflect.Float32, reflect.Float64:
+			n, err := strconv.ParseFloat(choice, v.Type().Bits())
+			return err == nil && v.Float() == n
+		}
+		return false
+	})
+	if !matches {
 		*errs = append(*errs, FieldError{
 			Field:   path,
 			Rule:    "oneof",

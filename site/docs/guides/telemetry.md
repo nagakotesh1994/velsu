@@ -41,6 +41,8 @@ app.Get("/metrics", metrics.MetricsHandler())
 
 `health.New(logger)` exposes zero-dependency `LiveHandler()` (`/livez`), `StartupHandler()` (`/startupz`), and `ReadyHandler()` (`/readyz`) with bounded per-check timeouts, `SetStarted(true)`, `MarkDraining()`, panic recovery, and sanitized JSON (no DSNs or internal errors leaked).
 
+Use a unique name for each check. Registering the same name twice panics. If draining starts or startup resets during a dependency check, the probe returns HTTP 503.
+
 ## Custom Tracing / Metrics Hooks
 
 Implement `telemetry.Hook` (`OnRequestStart` / `OnRequestEnd`)—and optionally `telemetry.RouteMatchHook` (`OnRouteMatched`) to receive the canonical route pattern as soon as the router selects a route—and pass it to `telemetry.New(myHook)`. Panics inside hooks are recovered safely so observability never breaks application responses.

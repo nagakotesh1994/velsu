@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"encoding/json"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -31,6 +32,8 @@ type Schema struct {
 	Maximum              *json.Number       `json:"maximum,omitempty"`
 	MinItems             *int               `json:"minItems,omitempty"`
 	MaxItems             *int               `json:"maxItems,omitempty"`
+	MinProperties        *int               `json:"minProperties,omitempty"`
+	MaxProperties        *int               `json:"maxProperties,omitempty"`
 	Description          string             `json:"description,omitempty"`
 }
 
@@ -68,6 +71,8 @@ type StandaloneSchema struct {
 	Maximum              *json.Number       `json:"maximum,omitempty"`
 	MinItems             *int               `json:"minItems,omitempty"`
 	MaxItems             *int               `json:"maxItems,omitempty"`
+	MinProperties        *int               `json:"minProperties,omitempty"`
+	MaxProperties        *int               `json:"maxProperties,omitempty"`
 	Defs                 map[string]*Schema `json:"$defs,omitempty"`
 }
 
@@ -131,6 +136,8 @@ func BuildStandaloneSchema(t reflect.Type) StandaloneSchema {
 		Maximum:              root.Maximum,
 		MinItems:             root.MinItems,
 		MaxItems:             root.MaxItems,
+		MinProperties:        root.MinProperties,
+		MaxProperties:        root.MaxProperties,
 	}
 	if len(gen.schemas) > 0 {
 		out.Defs = gen.schemas
@@ -362,6 +369,10 @@ func applyValidateTagToSchema(s *Schema, fieldType reflect.Type, tag string) (ha
 				if n, err := strconv.Atoi(param); err == nil {
 					s.MinLength = &n
 				}
+			case reflect.Map:
+				if n, err := strconv.Atoi(param); err == nil {
+					s.MinProperties = &n
+				}
 			case reflect.Slice, reflect.Array:
 				if n, err := strconv.Atoi(param); err == nil {
 					s.MinItems = &n
@@ -372,8 +383,8 @@ func applyValidateTagToSchema(s *Schema, fieldType reflect.Type, tag string) (ha
 					s.Minimum = num
 				}
 			case reflect.Float32, reflect.Float64:
-				if _, err := strconv.ParseFloat(param, 64); err == nil {
-					n := json.Number(param)
+				if value, err := strconv.ParseFloat(param, 64); err == nil && !math.IsInf(value, 0) && !math.IsNaN(value) {
+					n := json.Number(strconv.FormatFloat(value, 'g', -1, 64))
 					s.Minimum = &n
 				}
 			}
@@ -382,6 +393,10 @@ func applyValidateTagToSchema(s *Schema, fieldType reflect.Type, tag string) (ha
 			case reflect.String:
 				if n, err := strconv.Atoi(param); err == nil {
 					s.MaxLength = &n
+				}
+			case reflect.Map:
+				if n, err := strconv.Atoi(param); err == nil {
+					s.MaxProperties = &n
 				}
 			case reflect.Slice, reflect.Array:
 				if n, err := strconv.Atoi(param); err == nil {
@@ -393,8 +408,8 @@ func applyValidateTagToSchema(s *Schema, fieldType reflect.Type, tag string) (ha
 					s.Maximum = num
 				}
 			case reflect.Float32, reflect.Float64:
-				if _, err := strconv.ParseFloat(param, 64); err == nil {
-					n := json.Number(param)
+				if value, err := strconv.ParseFloat(param, 64); err == nil && !math.IsInf(value, 0) && !math.IsNaN(value) {
+					n := json.Number(strconv.FormatFloat(value, 'g', -1, 64))
 					s.Maximum = &n
 				}
 			}
@@ -410,6 +425,10 @@ func applyValidateTagToSchema(s *Schema, fieldType reflect.Type, tag string) (ha
 					reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 					if iv, err := strconv.ParseInt(f, 10, 64); err == nil {
 						enum = append(enum, iv)
+						continue
+					}
+					if uv, err := strconv.ParseUint(f, 10, 64); err == nil {
+						enum = append(enum, uv)
 						continue
 					}
 				case reflect.Float32, reflect.Float64:

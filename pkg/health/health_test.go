@@ -13,6 +13,42 @@ import (
 	"time"
 )
 
+func TestReadinessTransitionDuringCheck(t *testing.T) {
+	for _, drain := range []bool{true, false} {
+		r := New(nil)
+		r.SetStarted(true)
+		r.Register("db", true, 0, func(context.Context) error {
+			if drain {
+				r.MarkDraining()
+			} else {
+				r.SetStarted(false)
+			}
+			return nil
+		})
+		w := httptest.NewRecorder()
+		r.ReadyHandler()(w, httptest.NewRequest("GET", "/readyz", nil))
+		want := "starting"
+		if drain {
+			want = "draining"
+		}
+		if w.Code != 503 || !strings.Contains(w.Body.String(), want) {
+			t.Errorf("want 503 %s, got %d %s", want, w.Code, w.Body)
+		}
+	}
+}
+
+func TestDuplicateCheckName(t *testing.T) {
+	r := New(nil)
+	check := func(context.Context) error { return nil }
+	r.Register("db", true, 0, check)
+	defer func() {
+		if recover() == nil {
+			t.Fatal("duplicate registration should panic")
+		}
+	}()
+	r.Register("db", false, 0, check)
+}
+
 func TestHealthLifecycleAndDrain(t *testing.T) {
 	silent := slog.New(slog.NewTextHandler(io.Discard, nil))
 	reg := New(silent)

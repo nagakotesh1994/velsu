@@ -246,9 +246,9 @@ export default function Home(): ReactNode {
         {/* Hero */}
         <header className={styles.hero}>
           <div className={styles.heroInner}>
-            <Link to="/docs/roadmap" className={styles.announcement}>
+            <Link to="/docs/upgrade-notes" className={styles.announcement}>
               <span className={styles.announcementDot} />
-              <span>Pre-release · Tested on Go 1.26 &amp; 1.27 with -race →</span>
+              <span>Pre-release · Health and validation changes →</span>
             </Link>
 
             <h1 className={styles.heroTitle}>

@@ -10,6 +10,23 @@ import (
 	"github.com/nagakotesh1994/velsu/pkg/response"
 )
 
+func TestNumericOneOf(t *testing.T) {
+	type input struct {
+		F float64 `validate:"oneof=1.0 2e1"`
+		G float32 `validate:"oneof=0.1"`
+		I int     `validate:"oneof=+1"`
+		U uint64  `validate:"oneof=01 18446744073709551615"`
+	}
+	for _, v := range []input{{1, .1, 1, 1}, {20, .1, 1, math.MaxUint64}} {
+		if errs := Struct(v); len(errs) != 0 {
+			t.Errorf("valid numeric choices rejected: %v", errs)
+		}
+	}
+	if errs := Struct(input{2, .2, 2, 2}); len(errs) != 4 {
+		t.Fatalf("expected four invalid choices, got %v", errs)
+	}
+}
+
 func TestValidateRules(t *testing.T) {
 	type sample struct {
 		Name     string   `json:"name" validate:"required,min=2,max=10"`

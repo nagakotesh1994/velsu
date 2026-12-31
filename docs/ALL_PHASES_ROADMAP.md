@@ -6,6 +6,8 @@ Core `go.mod` must remain strictly **zero-dependency** (Go standard library only
 
 ## Completed Work
 
+Velsu requires Go 1.26 or newer. Health probes, latency histograms, database pool metrics and MCP input wrapping are available. See the [upgrade notes](../site/docs/upgrade-notes.md) for changes to readiness, validation and generated schemas.
+
 ### Core Framework Foundations (Commits `c6a6cbc` & `fc7210a`)
 - [x] **Core Engine (`velsu`, `pkg/router`, `pkg/middleware`, `pkg/response`):** `velsu.New()`, `App` with timeouts & graceful shutdown, `*http.ServeMux` wrapper, isolated nested groups, `HandleTyped[Req, Res]`, `Chain`, `RequestID`, `slog` `Logger`, `Recover`, spec-safe `CORS`, buffered `JSON`, RFC 9457 Problem Details (`422` `FieldError`), and SSE streaming (`SSEWriter`, `StreamSSE`).
 - [x] **Validation & Auto OpenAPI 3.1 (`pkg/validate`, `pkg/openapi`):** Zero-dep struct-tag validator, OpenAPI `3.1.0` generator, standalone JSON Schema (`$defs`), lazy `GET /openapi.json`, and toggleable offline `GET /docs`.
@@ -42,10 +44,9 @@ Core `go.mod` must remain strictly **zero-dependency** (Go standard library only
 ---
 
 ## Upcoming Phases (Pending Approval — One Phase at a Time)
-- [ ] **Go `go.mod` Minimum Bump:** CI now runs Go `1.26` & `1.27`; confirm when to bump root `go.mod` from `go 1.24` (EOL Feb 2026) to `go 1.26`.
-- [ ] **Phase C Extended Observability (`OBS-05`–`12`):** Latency histograms, `pkg/health` (`livez`/`readyz`/`startupz`), log/trace redaction policy, bounded async hook queues, runtime/DB pool metrics, and optional `integrations/observability-otel`.
-- [ ] **Unified Contract Engine, Binding & Full OpenAPI 3.1 (`pkg/contract`, `pkg/binding`):** Compile typed contracts once at registration to drive path/query/header/cookie/JSON/multipart binding, expanded validation (regex, UUID, IP, cross-field, conditional required), full OpenAPI 3.1 parity (security schemes, 400/413/422 auto-docs, nullable/required drift fixes), MCP object-schema wrapping for primitives/collections, and `Fuzz*` tests.
+- [ ] **Phase C Extended Observability (`OBS-05`–`12`):** Log/trace redaction policy, bounded async hook queues, runtime metrics, and optional `integrations/observability-otel`.
+- [ ] **Unified Contract Engine, Binding & Full OpenAPI 3.1 (`pkg/contract`, `pkg/binding`):** Compile typed contracts once at registration to drive path/query/header/cookie/JSON/multipart binding, expanded validation (regex, UUID, IP, cross-field, conditional required), full OpenAPI 3.1 parity (security schemes, 400/413/422 auto-docs, nullable/required drift fixes), and additional fuzz tests.
 - [ ] **MCP Extensions & Zero-Dep AI SDK (`pkg/mcp`, `pkg/ai`, `pkg/aitest`):** Resources, URI templates, prompts, SSE progress notifications, pagination, stdio transport, provider-agnostic AI REST adapters, structured output, signed human-in-the-loop approvals, and fake test harnesses.
-- [ ] **Laravel-Class App Core (Zero-Dep Stdlib):** `pkg/config` (`.env` + strict validation), `pkg/tasks` (structured concurrency + post-response background work), `pkg/events`, `pkg/auth` (guards, RBAC policies/gates, rate limiter with IPv6 `/64` grouping, audit logs), `pkg/cache`, `pkg/storage`, `pkg/queue`, `pkg/workflow`, `pkg/schedule`, `pkg/notify`, `pkg/lang`, `pkg/health`.
+- [ ] **Laravel-Class App Core (Zero-Dep Stdlib):** `pkg/config` (`.env` + strict validation), `pkg/tasks` (structured concurrency + post-response background work), `pkg/events`, `pkg/auth` (guards, RBAC policies/gates, rate limiter with IPv6 `/64` grouping, audit logs), `pkg/cache`, `pkg/storage`, `pkg/queue`, `pkg/workflow`, `pkg/schedule`, `pkg/notify`, `pkg/lang`.
 - [ ] **Official Heavy-App Integration Modules (`integrations/*/go.mod`):** `db` (Postgres/MySQL/SQLite/MongoDB), `valkey`, `storage-s3`, `auth-crypto` (Argon2/OAuth2/2FA/Passkeys), `realtime` (WebSockets), `notify-smtp`, `inertia`, `otel`.
-- [ ] **DX, Benchmarks & v1.0 Release Gate:** Expand `cmd/velsu` generators, cross-framework `benchmarks/` module (including pprof optimizations and leak checks), Windows + Linux CI matrix running `integrations/*` and `govulncheck`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `v1.0.0` release checklist.
+- [ ] **DX, Benchmarks & v1.0 Release Gate:** Expand `cmd/velsu` generators, cross-framework `benchmarks/` module (including pprof optimizations and leak checks), Windows + Linux CI matrix running `integrations/*` and `govulncheck`, `CONTRIBUTING.md`, and `v1.0.0` release checklist.

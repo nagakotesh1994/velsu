@@ -6,7 +6,7 @@ velsu/
 ├── AGENT.md                  # AI agent instructions & architecture invariants
 ├── README.md                 # Public overview, quickstart, packages, benchmarks
 ├── LICENSE                   # Verbatim Apache License 2.0
-├── go.mod                    # github.com/nagakotesh1994/velsu (go 1.24, 0 external deps)
+├── go.mod                    # github.com/nagakotesh1994/velsu (go 1.26, 0 external deps)
 ├── velsu.go                  # Root API (New, App, Handle, Run, Serve, options)
 ├── velsu_test.go             # End-to-end, write timeout, & graceful shutdown tests
 ├── cmd/
@@ -18,7 +18,8 @@ velsu/
 │   ├── validate/             # Recursive struct/slice/map validator, exact int bounds, CompileType
 │   ├── openapi/              # OpenAPI 3.1 generator, standalone JSON Schema ($defs), /openapi.json & /docs
 │   ├── mcp/                  # Dual-version MCP (2025-03-26 + stateless 2026-07-28), Origin/auth, cancel registry
-│   ├── telemetry/            # Atomic HTTP metrics, method-bounded Prometheus handler, Hook interface
+│   ├── telemetry/            # HTTP histograms, MCP outcomes, DB pool metrics and hooks
+│   ├── health/                # Liveness, readiness, startup and drain transitions
 │   └── migrate/              # Zero-dep SQL/Go migrations (postgres, sqlite, mysql) & reusable RunCLI
 ├── integrations/             # Separate Go modules (external deps kept out of core)
 │   ├── mcpsdk/               # Official github.com/modelcontextprotocol/go-sdk v1.9.1 interop tests

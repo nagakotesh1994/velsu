@@ -14,6 +14,31 @@ import (
 	"github.com/nagakotesh1994/velsu/pkg/router"
 )
 
+func TestNumericAndMapConstraints(t *testing.T) {
+	type input struct {
+		Price  float64           `validate:"min=.5,max=+2"`
+		ID     uint64            `validate:"oneof=18446744073709551615"`
+		Labels map[string]string `validate:"min=1,max=3"`
+	}
+	s := BuildStandaloneSchema(reflect.TypeFor[input]())
+	for name, want := range map[string][]string{
+		"Price":  {`"minimum":0.5`, `"maximum":2`},
+		"ID":     {`"enum":[18446744073709551615]`},
+		"Labels": {`"minProperties":1`, `"maxProperties":3`},
+	} {
+		b, err := json.Marshal(s.Properties[name])
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		for _, part := range want {
+			if !strings.Contains(string(b), part) {
+				t.Errorf("%s: missing %s in %s", name, part, b)
+			}
+		}
+	}
+}
+
 func TestSchemaGenerationComplexTypesAndCycles(t *testing.T) {
 	type Embedded struct {
 		ID string `json:"id" validate:"required"`
