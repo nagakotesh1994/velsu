@@ -28,16 +28,6 @@ This command generates static content into the `build` directory and can be serv
 
 ## Deployment
 
-Using SSH:
+Pushing changes under `site/` or to `.github/workflows/docs.yml` on `main` triggers [Deploy Docs to GitHub Pages](https://github.com/nagakotesh1994/velsu/actions/workflows/docs.yml). The build verifies that each compatibility archive contains exactly its tracked `index.cjs` and `package.json`, installs locked dependencies, typechecks the site and uploads the static build.
 
-```bash
-USE_SSH=true npm run deploy
-```
-
-Not using SSH:
-
-```bash
-GIT_USER=<Your GitHub username> npm run deploy
-```
-
-If you are using GitHub Pages for hosting, this command is a convenient way to build the website and push to the `gh-pages` branch.
+The deployment job publishes that artifact to [the live site](https://nagakotesh1994.github.io/velsu/). Check both jobs before announcing an update. If a transient download failure interrupts deployment, rerun the failed job from GitHub Actions.
