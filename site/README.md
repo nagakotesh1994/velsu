@@ -1,6 +1,6 @@
 # Website
 
-This website uses [Docusaurus](https://docusaurus.io/). Use Node.js 22.12 or newer. The website dependencies are separate from the Go framework.
+This website uses [Docusaurus](https://docusaurus.io/). Use Node.js 22.13 or newer. The website dependencies are separate from the Go framework.
 
 ## Installation
 

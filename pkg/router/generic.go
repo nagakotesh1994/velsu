@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
-	"slices"
 	"sync"
 
 	"github.com/nagakotesh1994/velsu/pkg/response"
@@ -193,22 +192,13 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 	}
 
 	base.mu.RLock()
-	hasGroupHTTPMW := !base.isRoot && hasMiddleware(base.middlewares)
-	hasRootHTTPMW := hasMiddleware(base.root.middlewares)
 	var combinedAuthz []Authorizer
 	if len(base.authorizers) > 0 || len(cfg.authorizers) > 0 {
 		combinedAuthz = make([]Authorizer, 0, len(base.authorizers)+len(cfg.authorizers))
-		combinedAuthz = append(combinedAuthz, slices.Clone(base.authorizers)...)
+		combinedAuthz = append(combinedAuthz, base.authorizers...)
 		combinedAuthz = append(combinedAuthz, cfg.authorizers...)
 	}
 	base.mu.RUnlock()
-
-	if cfg.mcpEnabled && hasGroupHTTPMW {
-		panic("router: cannot expose MCP tool on route " + pattern + " inside a group with raw HTTP middleware; use group.Authorize(...) or WithAuthorizer(...) so REST and MCP enforce identical policy")
-	}
-	if cfg.mcpEnabled && hasRootHTTPMW && len(combinedAuthz) == 0 && !cfg.allowPublicMCP {
-		panic("router: cannot expose MCP tool on route " + pattern + " while root HTTP middleware is registered without an Authorizer or explicit WithAllowPublicMCP(); raw HTTP middleware does not run on /mcp")
-	}
 
 	successStatus := http.StatusOK
 	if cfg.hasStatus {

@@ -293,6 +293,13 @@ func (r *Router) handleWithMeta(pattern string, h http.Handler, meta RouteInfo) 
 	r.assertMutable("register route " + fullPattern)
 
 	if meta.MCPTool {
+		// Check the middleware snapshot under the same lock as Use and publication.
+		if !r.isRoot && hasMiddleware(r.middlewares) {
+			panic("router: cannot expose MCP tool on route " + fullPattern + " inside a group with raw HTTP middleware; use group.Authorize(...) or WithAuthorizer(...) so REST and MCP enforce identical policy")
+		}
+		if hasMiddleware(r.root.middlewares) && !meta.HasAuthorizer && !meta.AllowPublicMCP {
+			panic("router: cannot expose MCP tool on route " + fullPattern + " while root HTTP middleware is registered without an Authorizer or explicit WithAllowPublicMCP(); raw HTTP middleware does not run on /mcp")
+		}
 		if _, exists := (*r.toolNames)[toolName]; exists {
 			panic("router: duplicate MCP tool name " + toolName)
 		}

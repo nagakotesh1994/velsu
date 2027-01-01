@@ -2,10 +2,14 @@ package router
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -76,11 +80,11 @@ func TestCompileParamsPanicsOnInvalidDefinitions(t *testing.T) {
 		typ  reflect.Type
 		path string
 	}{
-		"non-struct":        {typ: reflect.TypeOf("bad"), path: "/x"},
-		"unexported tagged": {typ: reflect.TypeOf(unexportedTagged{}), path: "/{secret}"},
-		"duplicate query":   {typ: reflect.TypeOf(dupQuery{}), path: "/x"},
-		"unsupported slice": {typ: reflect.TypeOf(unsupportedType{}), path: "/x"},
-		"double body":       {typ: reflect.TypeOf(doubleBody{}), path: "/x"},
+		"non-struct":         {typ: reflect.TypeOf("bad"), path: "/x"},
+		"unexported tagged":  {typ: reflect.TypeOf(unexportedTagged{}), path: "/{secret}"},
+		"duplicate query":    {typ: reflect.TypeOf(dupQuery{}), path: "/x"},
+		"unsupported slice":  {typ: reflect.TypeOf(unsupportedType{}), path: "/x"},
+		"double body":        {typ: reflect.TypeOf(doubleBody{}), path: "/x"},
 		"body without param": {typ: reflect.TypeOf(noParams{}), path: "/x"},
 	}
 
@@ -93,6 +97,60 @@ func TestCompileParamsPanicsOnInvalidDefinitions(t *testing.T) {
 			}()
 			compileParams(tc.typ, tc.path)
 		})
+	}
+}
+
+func TestMixedJSONRequestsInParallel(t *testing.T) {
+	type payload struct {
+		Name string `json:"name" validate:"required"`
+	}
+	app := New()
+	echo := func(_ context.Context, p payload) (payload, error) { return p, nil }
+	HandleTyped(app, "POST /normal", echo)
+	HandleTyped(app, "POST /strict", echo, WithDisallowUnknownFields())
+	var wg sync.WaitGroup
+	for i := range 12 {
+		wg.Go(func() {
+			for j := range 30 {
+				name := fmt.Sprintf("request-%d-%d", i, j)
+				if j == 0 {
+					name += strings.Repeat("a", maxPooledBufferCap)
+				}
+				body := `{"name":"` + name + `"}`
+				path := "/normal"
+				if j%2 == 0 {
+					path = "/strict"
+				}
+				w := httptest.NewRecorder()
+				app.ServeHTTP(w, httptest.NewRequest("POST", path, strings.NewReader(body)))
+				if w.Code != http.StatusOK || w.Body.String() != body+"\n" {
+					t.Errorf("unexpected response for request %d-%d: HTTP %d, %d bytes", i, j, w.Code, w.Body.Len())
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestMixedRegistrationIsSerialized(t *testing.T) {
+	for range 50 {
+		r := New()
+		result := make(chan any, 2)
+		attempt := func(register func()) {
+			defer func() { result <- recover() }()
+			register()
+		}
+		go attempt(func() { r.Use(func(h http.Handler) http.Handler { return h }) })
+		go attempt(func() {
+			HandleTyped(r, "GET /demo", func(context.Context, Empty) (Empty, error) {
+				return Empty{}, nil
+			}, WithMCPTool("demo", "Demo"))
+		})
+		a, b := <-result, <-result
+		if (a == nil) == (b == nil) || r.HasRootMiddleware() == (len(r.Routes()) != 0) {
+			t.Fatalf("expected exactly one registration to succeed, got %v and %v", a, b)
+		}
 	}
 }
 
@@ -109,8 +167,14 @@ func FuzzDecodeJSONReaderStrict(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var a, b payload
-		_ = decodeJSONReader(bytes.NewReader(data), false, &a)
-		_ = decodeJSONReader(bytes.NewReader(data), true, &b)
+		normal := decodeJSONReader(bytes.NewReader(data), false, &a)
+		strict := decodeJSONReader(bytes.NewReader(data), true, &b)
+		if strict == nil && (normal != nil || a != b) {
+			t.Fatal("strict and normal decoding disagree on an accepted payload")
+		}
+		if normal == nil && (!json.Valid(bytes.TrimSpace(data)) || bytes.Equal(bytes.TrimSpace(data), []byte("null"))) {
+			t.Fatal("accepted invalid or null JSON")
+		}
 	})
 }
 

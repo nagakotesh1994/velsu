@@ -32,6 +32,17 @@ jobs:
           cache: npm
           cache-dependency-path: site/package-lock.json
 
+      - name: Verify packaged adapters against their source
+        working-directory: site/compat
+        run: |
+          for name in domutils html-minifier-terser; do
+            archive=$(node -p "'velsu-$name-compat-' + require('./$name/package.json').version + '.tgz'")
+            diff -u <(printf '%s\n' package/index.cjs package/package.json) <(tar -tzf "$archive" | sort)
+            for file in index.cjs package.json; do
+              tar -xOzf "$archive" "package/$file" | cmp - "$name/$file"
+            done
+          done
+
       - name: Install dependencies
         working-directory: site
         run: npm ci

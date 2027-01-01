@@ -47,9 +47,19 @@ A temporary external Go module compared a single GET route, a reused request and
 
 The two tables use different response writers and workloads. Compare rows within each table only. This narrow test does not rank whole frameworks. Replacing the matcher would require separate compatibility tests for method handling, redirects, escaped paths, authorization and telemetry.
 
+## Compiled validation
+
+Using the same five-field product benchmark on `fb318cf` and the updated validator, median time fell from 532 to 323 ns/op. Allocations fell from 216 bytes in three allocations to zero. This measures successful validation after type compilation, excluding HTTP dispatch and JSON decoding.
+
+Both binaries ran on one pinned CPU with Go 1.27.5 on Windows amd64. Eight pairs alternated execution order. To repeat the workload, use the same `pkg/validate/validate_bench_test.go` in both checkouts and run:
+
+```sh
+go test ./pkg/validate -run '^$' -bench CompiledValidation -benchmem -cpu 1 -benchtime 400ms -count 8
+```
+
 ## Verification scope
 
 - Standard Go build, vet and tests, including validation, malformed input, route metadata and authorization regression cases.
 - Race detector on Linux using WSL for all core test packages. MCP SDK and disposable MySQL, PostgreSQL and SQLite integration tests ran separately on Windows.
 - Go vulnerability scan including tests on the root and both integration modules. No reachable findings. The MCP SDK module graph contained an advisory outside the scanned call paths.
-- The documentation site has separate Node dependencies. See [site maintenance notes](../site/README.md) for remaining audit findings. Neither the tests nor the dependency scans establish absence of vulnerabilities.
+- The documentation site has separate Node dependencies. See [site maintenance notes](../site/README.md) for the compatibility packages and audit procedure. Neither the tests nor the dependency scans establish absence of vulnerabilities.

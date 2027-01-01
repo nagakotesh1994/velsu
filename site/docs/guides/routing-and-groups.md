@@ -121,6 +121,7 @@ func main() {
 Run this as a separate program. Visit [the example item](http://127.0.0.1:8080/items/42?lang=fr) to get `{"id":42,"lang":"fr"}`. Try changing the ID to `abc` for HTTP 400 or `0` for HTTP 422.
 
 - Use strings, signed or unsigned integers, or booleans (`true` and `false`). Missing query fields keep their Go zero value. Duplicate values for a declared query field return HTTP 400.
+- If you declare a `query` field, Velsu checks the entire encoded query string after `?` before parsing it. Requests over 16 KiB (16,384 bytes) return HTTP 400. Path-only bindings skip this check.
 - Each exported field needs one source. Use `json` tags to name fields in validation errors. If you omit the JSON tag, errors use the Go field name.
 - An optional struct field tagged `body:"json"` receives the entire JSON object. When present, the body is required. Without this field the handler ignores the body.
 - HTTP parameters are unavailable to MCP tools. Combining `WithParams()` with `WithMCPTool` fails at registration.

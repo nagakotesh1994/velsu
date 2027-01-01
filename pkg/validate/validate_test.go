@@ -239,6 +239,20 @@ func TestValidateCycleGuard(t *testing.T) {
 	}
 }
 
+func TestRecursiveCollectionsAndSharedChildren(t *testing.T) {
+	type item struct {
+		Name string `json:"name" validate:"required"`
+	}
+	child := new(item)
+	m := map[string]any{"first": child, "second": child}
+	s := []any{m}
+	m["loop"] = s
+	errs := Struct(m)
+	if len(errs) != 2 || errs[0].Field != "first.name" || errs[1].Field != "second.name" {
+		t.Fatalf("expected both sibling errors exactly once, got %v", errs)
+	}
+}
+
 func TestValidateUnicodeRuneLength(t *testing.T) {
 	type msg struct {
 		Text string `json:"text" validate:"min=2,max=4"`
