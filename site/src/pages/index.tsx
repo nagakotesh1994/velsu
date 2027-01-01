@@ -17,11 +17,45 @@ type CodeTab = {
 
 const codeTabs: CodeTab[] = [
   {
+    id: 'routing',
+    label: 'Routing',
+    file: 'main.go',
+    lang: 'go',
+    summary: 'Open /items/42?lang=fr. Try /items/abc for a 400 or /items/0 for a 422.',
+    href: '/docs/guides/routing-and-groups',
+    cta: 'Routing guide',
+    code: `package main
+
+import (
+	"context"
+	"log"
+
+	"github.com/nagakotesh1994/velsu"
+)
+
+type Lookup struct {
+	ID   int64  \`path:"id" json:"id" validate:"min=1"\`
+	Lang string \`query:"lang" json:"lang" validate:"omitempty,oneof=en fr"\`
+}
+
+func show(ctx context.Context, in Lookup) (Lookup, error) {
+	return in, nil
+}
+
+func main() {
+	app := velsu.New()
+	velsu.Get(app, "/items/{id}", show, velsu.WithParams())
+	if err := app.Run(context.Background(), "127.0.0.1:8080"); err != nil {
+		log.Fatal(err)
+	}
+}`,
+  },
+  {
     id: 'api',
     label: 'Typed API',
     file: 'main.go',
     lang: 'go',
-    summary: 'Strongly typed JSON handlers directly on net/http.ServeMux.',
+    summary: 'POST {"sku":"pen","quantity":2} to /api/v1/orders for a 201 response.',
     href: '/docs/guides/typed-handlers',
     cta: 'Typed handlers guide',
     code: `package main
@@ -56,7 +90,7 @@ func main() {
 		velsu.WithDisallowUnknownFields(),
 	)
 
-	if err := app.Run(context.Background(), ":8080"); err != nil {
+	if err := app.Run(context.Background(), "127.0.0.1:8080"); err != nil {
 		log.Fatal(err)
 	}
 }`,
@@ -158,7 +192,7 @@ const features: Feature[] = [
   },
   {
     title: 'Type-Safe Routing',
-    description: 'Built on net/http.ServeMux with isolated groups, generic handlers, and serialized Freeze().',
+    description: 'Bind path and query values with WithParams(), group routes, or register resource actions.',
     href: '/docs/guides/routing-and-groups',
     icon: (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -292,8 +326,8 @@ export default function Home(): ReactNode {
               <div className={styles.statLabel}>Core External Deps</div>
             </div>
             <div className={styles.statItem}>
-              <div className={styles.statValue}>2</div>
-              <div className={styles.statLabel}>MCP Revisions (2025 &amp; 2026)</div>
+              <div className={styles.statValue}>Go 1.26+</div>
+              <div className={styles.statLabel}>Required Go Version</div>
             </div>
             <div className={styles.statItem}>
               <div className={styles.statValue}>3</div>
@@ -311,10 +345,10 @@ export default function Home(): ReactNode {
           <div className={styles.container}>
             <div className={styles.sectionHeader}>
               <span className={styles.eyebrow}>Developer Experience</span>
-              <h2 className={styles.sectionTitle}>Write less glue. Ship safer APIs.</h2>
+              <h2 className={styles.sectionTitle}>Start with a typed route.</h2>
               <p className={styles.sectionLead}>
-                Explore how Velsu turns idiomatic Go structs into validated endpoints, live OpenAPI
-                docs, AI-ready MCP tools, and locked database migrations.
+                Save either of the first two examples as <code>main.go</code> in a Go module with Velsu installed.
+                Run <code>go run .</code> to start the server on <code>127.0.0.1:8080</code>.
               </p>
             </div>
 
