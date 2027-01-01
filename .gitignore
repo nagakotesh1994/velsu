@@ -25,6 +25,7 @@ Thumbs.db
 
 # Docusaurus documentation site
 site/node_modules/
+site/compat/**/node_modules/
 site/build/
 site/.docusaurus/
 site/.cache-loader/
