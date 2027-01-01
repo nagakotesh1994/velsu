@@ -6,7 +6,7 @@ import type * as Preset from '@docusaurus/preset-classic';
 // updating `url` and changing `baseUrl` from '/velsu/' to '/'.
 const config: Config = {
   title: 'Velsu',
-  tagline: 'Zero-dependency, type-safe, AI-native Go API framework on net/http',
+  tagline: 'Zero-dependency, type-safe, developer-first Go API framework on net/http',
   favicon: 'img/favicon-32x32.png',
 
   headTags: [
@@ -38,6 +38,7 @@ const config: Config = {
 
   future: {
     v4: true,
+    faster: {swcHtmlMinimizer: true},
   },
 
   url: 'https://nagakotesh1994.github.io',

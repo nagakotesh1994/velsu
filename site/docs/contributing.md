@@ -3,7 +3,7 @@ id: contributing
 title: Contributing
 ---
 
-Thank you for contributing to **Velsu**!
+Start with the [design principles](https://github.com/nagakotesh1994/velsu/blob/main/docs/DESIGN_PRINCIPLES.md). Make the common path easy to write, read and debug in an ordinary Go editor. AI tools are optional.
 
 ## Core Rules
 

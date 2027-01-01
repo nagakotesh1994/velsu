@@ -34,7 +34,7 @@ func greet(ctx context.Context, in Input) (Reply, error) {
 }
 ```
 
-Register the function inside `main` with `velsu.Handle(app, "POST /greet", greet)`. The [quickstart](/docs/getting-started/quickstart) includes the imports and server setup.
+Register the function inside `main` with `velsu.Post(app, "/greet", greet)`. The [quickstart](/docs/getting-started/quickstart) includes the imports and server setup.
 
 </TabItem>
 <TabItem value="ok" label="200 OK">

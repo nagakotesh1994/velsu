@@ -56,7 +56,7 @@ func main() {
 	})
 
 	api := app.Group("/api/v1")
-	velsu.Handle(api, "POST /orders", func(ctx context.Context, req CreateOrderReq) (OrderRes, error) {
+	velsu.Post(api, "/orders", func(ctx context.Context, req CreateOrderReq) (OrderRes, error) {
 		return OrderRes{ID: "ord-1", Email: req.Email}, nil
 	},
 		velsu.WithStatus(http.StatusCreated),

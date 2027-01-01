@@ -44,6 +44,7 @@ type (
 
 // Re-exported handler option helpers.
 var (
+	WithParams                = router.WithParams
 	WithStatus                = router.WithStatus
 	WithDisallowUnknownFields = router.WithDisallowUnknownFields
 	WithSkipValidation        = router.WithSkipValidation

@@ -4,6 +4,15 @@ All notable changes to **Velsu** (`github.com/nagakotesh1994/velsu`) are documen
 
 ## Unreleased (`v0.1.0-alpha` candidate)
 
+### Typed routing & performance
+- Added opt-in `WithParams()` for HTTP path and query fields and a separate JSON body, plus `Route` and `Resource` for explicit controller registration.
+- Added a 16 KiB raw query size guard (`maxRawQueryBytes`), skipped `url.ParseQuery` when `RawQuery` is empty, and added security/edge-case tests plus `FuzzDecodeJSONReaderStrict` and `FuzzBindParams`.
+- Pooled bounded JSON request/response buffers (`maxPooledBufferCap` = 64 KiB) and used single-pass `json.Unmarshal` on the permissive decode path (dropping `BenchmarkVelsuTypedJSONPost` from 39 → 27 allocs/op and 6,094 → 4,494 ns/op on the local benchmark machine).
+- Pre-stripped the HTTP method from the canonical route path passed to `middleware.SetRoutePattern`.
+- Validation now reuses field metadata, parsed rule names and enum choices by Go type.
+- Added `velsu.Get`, `Post`, `Put`, `Patch` and `Delete` for typed functions and controller methods. They delegate to `velsu.Handle` at registration. Existing routes, options and HTTP handler methods remain compatible.
+- Added [design principles](docs/DESIGN_PRINCIPLES.md), controller examples and comparative benchmarks.
+
 ### Validation, schemas and readiness
 - Numeric `oneof` checks compare values using the field's numeric type. Large unsigned choices remain JSON numbers in generated schemas.
 - OpenAPI and MCP schemas encode floating-point bounds as valid JSON and include map size constraints.

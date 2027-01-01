@@ -1,14 +1,14 @@
 # Website
 
-This website is built using [Docusaurus](https://docusaurus.io/), a modern static website generator.
+This website uses [Docusaurus](https://docusaurus.io/). Use Node.js 22.12 or newer. The website dependencies are separate from the Go framework.
 
 ## Installation
 
 ```bash
-npm install
+npm ci
 ```
 
-**Note**: feel free to use the package manager of your choice.
+Run `npm run typecheck`, `npm run build` and `npm audit` when changing dependencies. Check search results after upgrading the HTML parser. The site uses SWC (`future.faster.swcHtmlMinimizer`) for static HTML minification. Local compatibility shims in `compat/` (packed as tiny `.tgz` tarballs for reliable `npm ci` resolution across platforms) replace `html-minifier-terser` (explicitly disabled so SWC handles HTML minification) and adapt `domutils` to the patched v4 release (`domhandler` + `domutils-modern`), so `npm audit` reports 0 vulnerabilities as of this commit. If you edit a shim under `compat/`, re-run `npm pack ./compat/<name> --pack-destination ./compat` followed by `npm install`. Re-run `npm audit` on every dependency update and do not expose the development server publicly.
 
 ## Local Development
 

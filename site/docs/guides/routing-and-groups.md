@@ -50,6 +50,14 @@ After [installing Velsu](/docs/getting-started/installation), save this file and
 
 ### Choosing a method
 
+For the most common JSON routes, pass a named function or a [controller method](/docs/guides/typed-handlers) directly.
+
+```go
+api := app.Group("/api")
+velsu.Get(api, "/greetings", greetings.Index)
+velsu.Post(api, "/greetings", greetings.Create)
+```
+
 Use `Get`, `Post`, `Put`, `Patch` or `Delete` when you need the HTTP request and response writer. For JSON endpoints that need decoding and validation, use a [typed handler](/docs/guides/typed-handlers).
 
 If a library already gives you an `http.Handler`, pass it to `app.Handle` with the method and path in one string. For example, you can mount the standard library’s static file server.
@@ -77,6 +85,84 @@ Restart the server, then open [localhost:8080/hello/Mira](http://127.0.0.1:8080/
 ### Query parameters
 
 For a value that is optional, use the query string. In the same handler, read `?lang=es` with `r.URL.Query().Get("lang")`. If the key is absent, Go returns an empty string.
+
+## Typed path and query inputs
+
+Add `velsu.WithParams()` to read parameters into a flat request struct. Without this option, typed routes keep their existing JSON behavior.
+
+```go title="main.go"
+package main
+
+import (
+    "context"
+    "log"
+
+    "github.com/nagakotesh1994/velsu"
+)
+
+type Lookup struct {
+    ID   int64  `path:"id" json:"id" validate:"min=1"`
+    Lang string `query:"lang" json:"lang" validate:"omitempty,oneof=en fr"`
+}
+
+func show(ctx context.Context, in Lookup) (Lookup, error) {
+    return in, nil
+}
+
+func main() {
+    app := velsu.New()
+    velsu.Get(app, "/items/{id}", show, velsu.WithParams())
+    if err := app.Run(context.Background(), "127.0.0.1:8080"); err != nil {
+        log.Fatal(err)
+    }
+}
+```
+
+Run this as a separate program. Visit [the example item](http://127.0.0.1:8080/items/42?lang=fr) to get `{"id":42,"lang":"fr"}`. Try changing the ID to `abc` for HTTP 400 or `0` for HTTP 422.
+
+- Use strings, signed or unsigned integers, or booleans (`true` and `false`). Missing query fields keep their Go zero value. Duplicate values for a declared query field return HTTP 400.
+- Each exported field needs one source. Use `json` tags to name fields in validation errors. If you omit the JSON tag, errors use the Go field name.
+- An optional struct field tagged `body:"json"` receives the entire JSON object. When present, the body is required. Without this field the handler ignores the body.
+- HTTP parameters are unavailable to MCP tools. Combining `WithParams()` with `WithMCPTool` fails at registration.
+
+## Resource routes
+
+To group controller actions, replace the `velsu.Get` line in the example above with the following block. Only the actions you supply are registered.
+
+```go
+items := velsu.Resource{
+    Show: velsu.Route(show, velsu.WithParams()).
+        Summary("Find an item").
+        Tags("Items"),
+}
+items.Register(app, "/items")
+```
+
+`Index` and `Store` use GET and POST on the collection. `Show`, `Update`, `Patch` and `Destroy` use GET, PUT, PATCH and DELETE on `/items/{id}`. Use `WithParams()` to receive the ID. To handle an update, add a separate body field to the request.
+
+```go
+type Changes struct {
+    Name string `json:"name" validate:"required,min=2"`
+}
+
+type UpdateItem struct {
+    ID   int64   `path:"id" json:"id" validate:"min=1"`
+    Body Changes `body:"json"`
+}
+```
+
+Send `{"name":"Hammer"}` to `PUT /items/42`. The handler receives `in.ID == 42` and `in.Body.Name == "Hammer"`. Use `velsu.Route(update, velsu.WithParams(), velsu.WithDisallowUnknownFields())` for the `Update` action to reject extra JSON fields.
+
+### Configure a single action
+
+For one route you can configure the action and register it directly. The final `Register` call installs it. Choose one registration style for each route.
+
+```go
+velsu.Route(show, velsu.WithParams()).
+    Summary("Find an item").
+    Tags("Items").
+    Register(app, "GET /items/{id}")
+```
 
 ## Route groups
 

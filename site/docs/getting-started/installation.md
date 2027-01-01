@@ -20,7 +20,7 @@ import TabItem from '@theme/TabItem';
 ```bash
 mkdir my-velsu-api && cd my-velsu-api
 go mod init example.com/my-velsu-api
-go get github.com/nagakotesh1994/velsu
+go get github.com/nagakotesh1994/velsu@main
 ```
 
   </TabItem>
@@ -30,7 +30,7 @@ go get github.com/nagakotesh1994/velsu
 mkdir my-velsu-api
 cd my-velsu-api
 go mod init example.com/my-velsu-api
-go get github.com/nagakotesh1994/velsu
+go get github.com/nagakotesh1994/velsu@main
 ```
 
   </TabItem>

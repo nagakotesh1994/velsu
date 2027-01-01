@@ -61,11 +61,11 @@ func (c *Config) applyDefaults() {
 
 // Document represents an OpenAPI 3.1 root object.
 type Document struct {
-	OpenAPI    string                `json:"openapi"`
-	Info       Info                  `json:"info"`
-	Servers    []Server              `json:"servers,omitempty"`
-	Paths      map[string]PathItem   `json:"paths"`
-	Components *Components           `json:"components,omitempty"`
+	OpenAPI    string              `json:"openapi"`
+	Info       Info                `json:"info"`
+	Servers    []Server            `json:"servers,omitempty"`
+	Paths      map[string]PathItem `json:"paths"`
+	Components *Components         `json:"components,omitempty"`
 }
 
 // Info holds API metadata.
@@ -168,15 +168,35 @@ func Build(r router.Registrar, cfg Config) Document {
 
 		if rt.IsTyped {
 			if rt.RequestType != nil && rt.RequestType != emptyType {
-				reqSchema := gen.schemaFor(rt.RequestType)
-				if rt.DisallowUnknownFields {
-					reqSchema = closedObjectSchema(gen, reqSchema)
+				bodyType := rt.RequestType
+				if len(rt.Parameters) > 0 {
+					bodyType = rt.BodyType
+					for _, p := range rt.Parameters {
+						schema := gen.schemaFor(p.Type)
+						required := applyValidateTagToSchema(schema, p.Type, p.Validation)
+						if p.In == "path" {
+							for i := range op.Parameters {
+								if op.Parameters[i].Name == p.Name {
+									op.Parameters[i].Schema = schema
+								}
+							}
+						} else {
+							op.Parameters = append(op.Parameters, Parameter{Name: p.Name, In: p.In, Required: required, Schema: schema})
+						}
+					}
+					op.Responses["400"] = Response{Description: "Invalid path or query parameter"}
 				}
-				op.RequestBody = &RequestBody{
-					Required: true,
-					Content: map[string]MediaType{
-						"application/json": {Schema: reqSchema},
-					},
+				if bodyType != nil {
+					reqSchema := gen.schemaFor(bodyType)
+					if rt.DisallowUnknownFields {
+						reqSchema = closedObjectSchema(gen, reqSchema)
+					}
+					op.RequestBody = &RequestBody{
+						Required: true,
+						Content: map[string]MediaType{
+							"application/json": {Schema: reqSchema},
+						},
+					}
 				}
 				probSchema := gen.schemaFor(problemType)
 				op.Responses[strconv.Itoa(http.StatusUnprocessableEntity)] = Response{
@@ -235,8 +255,8 @@ func Register(r router.Registrar, cfg Config) {
 	logger := base.Logger()
 
 	var (
-		once    sync.Once
-		payload []byte
+		once     sync.Once
+		payload  []byte
 		buildErr error
 	)
 

@@ -62,11 +62,11 @@ func main() {
 	admin := app.Group("/api/v1/admin")
 	admin.Authorize(requireAdminHeader)
 
-	velsu.Handle(admin, "GET /status", func(ctx context.Context, _ velsu.Empty) (map[string]string, error) {
+	velsu.Get(admin, "/status", func(ctx context.Context, _ velsu.Empty) (map[string]string, error) {
 		return map[string]string{"request_id": middleware.RequestIDFromContext(ctx)}, nil
 	})
 
-	velsu.Handle(app, "GET /boom", func(ctx context.Context, _ velsu.Empty) (velsu.Empty, error) {
+	velsu.Get(app, "/boom", func(ctx context.Context, _ velsu.Empty) (velsu.Empty, error) {
 		return velsu.Empty{}, errors.New("secret internal db password")
 	})
 

@@ -10,10 +10,31 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"sync"
 
 	"github.com/nagakotesh1994/velsu/pkg/response"
 	"github.com/nagakotesh1994/velsu/pkg/validate"
 )
+
+const maxPooledBufferCap = 64 << 10
+
+var encodeBufPool = sync.Pool{
+	New: func() any {
+		return new(bytes.Buffer)
+	},
+}
+
+func getEncodeBuf() *bytes.Buffer {
+	buf := encodeBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func putEncodeBuf(buf *bytes.Buffer) {
+	if buf.Cap() <= maxPooledBufferCap {
+		encodeBufPool.Put(buf)
+	}
+}
 
 // Empty marks a typed handler request or response as having no JSON body.
 type Empty struct{}
@@ -24,6 +45,7 @@ var emptyType = reflect.TypeOf(Empty{})
 type HandlerFunc[Req, Res any] func(ctx context.Context, req Req) (Res, error)
 
 type handlerConfig struct {
+	params                bool
 	status                int
 	hasStatus             bool
 	disallowUnknownFields bool
@@ -212,6 +234,27 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 		AllowPublicMCP:        cfg.allowPublicMCP,
 	}
 
+	var bindings []paramBinding
+	bodyIndex := -1
+	if cfg.params {
+		if cfg.mcpEnabled {
+			panic("router: WithParams cannot be combined with MCP")
+		}
+		_, path, _ := joinPattern(base.prefix, pattern)
+		bindings, bodyIndex = compileParams(reqType, path)
+		if bodyIndex >= 0 {
+			meta.BodyType = reqType.Field(bodyIndex).Type
+		} else if cfg.disallowUnknownFields {
+			panic("router: strict JSON decoding requires a body field")
+		}
+		for _, b := range bindings {
+			param := b.param
+			if cfg.skipValidation {
+				param.Validation = ""
+			}
+			meta.Parameters = append(meta.Parameters, param)
+		}
+	}
 	if cfg.mcpEnabled {
 		disallowUnknown := cfg.disallowUnknownFields
 		skipValidation := cfg.skipValidation
@@ -262,7 +305,17 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 
 		var input Req
 		if !reqIsEmpty {
-			if err := decodeJSONBody(w, req, maxBody, cfg.disallowUnknownFields, &input); err != nil {
+			var err error
+			if bindings != nil {
+				err = bindParams(req, &input, bindings)
+				if err == nil && bodyIndex >= 0 {
+					body := reflect.ValueOf(&input).Elem().Field(bodyIndex).Addr().Interface()
+					err = decodeJSONBody(w, req, maxBody, cfg.disallowUnknownFields, body)
+				}
+			} else {
+				err = decodeJSONBody(w, req, maxBody, cfg.disallowUnknownFields, &input)
+			}
+			if err != nil {
 				if writeErr := response.FromError(w, err); writeErr != nil {
 					logger.ErrorContext(req.Context(), "failed to write decode error response", slog.Any("error", writeErr))
 				}
@@ -298,10 +351,12 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 			return
 		}
 
-		// Encode completely before writing headers so serialization failures
-		// return a sanitized RFC 9457 HTTP 500 instead of 200 with an empty body.
-		var buf bytes.Buffer
-		if err := json.NewEncoder(&buf).Encode(res); err != nil {
+		// Encode completely into a pooled buffer before writing headers so
+		// serialization failures return a sanitized RFC 9457 HTTP 500 instead
+		// of 200 with an empty body.
+		buf := getEncodeBuf()
+		if err := json.NewEncoder(buf).Encode(res); err != nil {
+			putEncodeBuf(buf)
 			logger.ErrorContext(req.Context(), "failed to encode JSON response",
 				slog.String("pattern", pattern),
 				slog.Any("error", err),
@@ -314,10 +369,12 @@ func HandleTyped[Req, Res any](r Registrar, pattern string, fn HandlerFunc[Req, 
 
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(successStatus)
-		if _, err := w.Write(buf.Bytes()); err != nil {
+		_, writeErr := w.Write(buf.Bytes())
+		putEncodeBuf(buf)
+		if writeErr != nil {
 			logger.ErrorContext(req.Context(), "failed to write JSON response",
 				slog.String("pattern", pattern),
-				slog.Any("error", err),
+				slog.Any("error", writeErr),
 			)
 		}
 	}), meta)
@@ -400,17 +457,19 @@ func decodeJSONBody(w http.ResponseWriter, req *http.Request, maxBytes int64, di
 }
 
 func decodeJSONReader(src io.Reader, disallowUnknown bool, dst any) error {
-	// Read full bounded payload so top-level literal JSON "null" can be rejected
-	// consistently for structs, scalars, slices, maps, and pointers (SEC-03).
-	raw, err := io.ReadAll(src)
-	if err != nil {
+	// Read full bounded payload into a pooled buffer so top-level literal JSON
+	// "null" can be rejected consistently for structs, scalars, slices, maps,
+	// and pointers (SEC-03) without extra slice-growth allocations.
+	buf := getEncodeBuf()
+	defer putEncodeBuf(buf)
+	if _, err := buf.ReadFrom(src); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			return response.NewProblemError(http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
 		}
 		return response.WrapProblemError(http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body", err)
 	}
-	trimmed := bytes.TrimSpace(raw)
+	trimmed := bytes.TrimSpace(buf.Bytes())
 	if len(trimmed) == 0 {
 		return response.NewProblemError(http.StatusBadRequest, "INVALID_JSON", "request body must not be empty")
 	}
@@ -418,10 +477,17 @@ func decodeJSONReader(src io.Reader, disallowUnknown bool, dst any) error {
 		return response.NewProblemError(http.StatusBadRequest, "INVALID_JSON", "request body must not be null")
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	if disallowUnknown {
-		dec.DisallowUnknownFields()
+	if !disallowUnknown {
+		// json.Unmarshal rejects trailing tokens / extra JSON values in a single
+		// pass with fewer allocations than json.NewDecoder.
+		if err := json.Unmarshal(trimmed, dst); err != nil {
+			return response.WrapProblemError(http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body", err)
+		}
+		return nil
 	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
 
 	if err := dec.Decode(dst); err != nil {
 		if errors.Is(err, io.EOF) {

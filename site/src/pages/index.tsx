@@ -28,6 +28,7 @@ const codeTabs: CodeTab[] = [
 
 import (
 	"context"
+	"log"
 	"net/http"
 
 	"github.com/nagakotesh1994/velsu"
@@ -47,7 +48,7 @@ func main() {
 	app := velsu.New()
 	api := app.Group("/api/v1")
 
-	velsu.Handle(api, "POST /orders",
+	velsu.Post(api, "/orders",
 		func(ctx context.Context, req CreateOrderReq) (OrderRes, error) {
 			return OrderRes{ID: "ord-1", SKU: req.SKU}, nil
 		},
@@ -55,7 +56,9 @@ func main() {
 		velsu.WithDisallowUnknownFields(),
 	)
 
-	_ = app.Run(context.Background(), ":8080")
+	if err := app.Run(context.Background(), ":8080"); err != nil {
+		log.Fatal(err)
+	}
 }`,
   },
   {
@@ -77,7 +80,7 @@ func main() {
 orders := app.Group("/api/v1/orders")
 orders.Authorize(requireMember) // Runs identically on REST & MCP
 
-velsu.Handle(orders, "POST /", createOrder,
+velsu.Post(orders, "/", createOrder,
 	velsu.WithSummary("Create an order"),
 	velsu.WithMCPTool("create_order", "Validate and create an order"),
 )`,
@@ -229,7 +232,7 @@ export default function Home(): ReactNode {
   const [copied, setCopied] = useState(false);
 
   const currentTab = codeTabs.find((t) => t.id === activeTab) ?? codeTabs[0];
-  const installCommand = 'go get github.com/nagakotesh1994/velsu';
+  const installCommand = 'go get github.com/nagakotesh1994/velsu@main';
 
   const handleCopy = () => {
     navigator.clipboard?.writeText(installCommand).then(() => {
@@ -241,25 +244,25 @@ export default function Home(): ReactNode {
   return (
     <Layout
       title="Zero-Dependency Go API Framework"
-      description="Velsu is a standalone, zero-dependency, type-safe, AI-native Go API framework built on net/http.">
+      description="Velsu is a standalone, zero-dependency, type-safe, developer-first Go API framework built on net/http.">
       <div className={styles.page}>
         {/* Hero */}
         <header className={styles.hero}>
           <div className={styles.heroInner}>
             <Link to="/docs/upgrade-notes" className={styles.announcement}>
               <span className={styles.announcementDot} />
-              <span>Pre-release · Health and validation changes →</span>
+              <span>Pre-release · Simpler typed routes →</span>
             </Link>
 
             <h1 className={styles.heroTitle}>
-              The Go Framework for{' '}
-              <span className={styles.heroTitleAccent}>Web &amp; AI APIs</span>
+              A Developer-First{' '}
+              <span className={styles.heroTitleAccent}>Go Framework</span>
             </h1>
 
             <p className={styles.heroSubtitle}>
-              Zero third-party dependencies in core. Built directly on standard{' '}
-              <code>net/http</code>—one Go struct drives decoding, validation, OpenAPI 3.1, and
-              hardened MCP tools.
+              Build APIs with ordinary Go functions and <code>net/http</code>.
+              Get validation and OpenAPI from your types, with zero third-party dependencies in core.
+              Add MCP tools when you need them.
             </p>
 
             <div className={styles.heroActions}>

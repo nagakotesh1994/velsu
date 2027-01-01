@@ -1,0 +1,6 @@
+{
+  "name": "@velsu/html-minifier-terser-compat",
+  "private": true,
+  "version": "1.0.0",
+  "main": "index.cjs"
+}

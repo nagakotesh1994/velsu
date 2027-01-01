@@ -6,7 +6,7 @@ Core `go.mod` must remain strictly **zero-dependency** (Go standard library only
 
 ## Completed Work
 
-Velsu requires Go 1.26 or newer. Health probes, latency histograms, database pool metrics and MCP input wrapping are available. See the [upgrade notes](../site/docs/upgrade-notes.md) for changes to readiness, validation and generated schemas.
+Velsu requires Go 1.26 or newer. Typed HTTP methods, controller resources, opt-in path and query binding, health probes, latency histograms, database pool metrics and MCP input wrapping are available. See the [upgrade notes](../site/docs/upgrade-notes.md) for changes to readiness, validation and generated schemas.
 
 ### Core Framework Foundations (Commits `c6a6cbc` & `fc7210a`)
 - [x] **Core Engine (`velsu`, `pkg/router`, `pkg/middleware`, `pkg/response`):** `velsu.New()`, `App` with timeouts & graceful shutdown, `*http.ServeMux` wrapper, isolated nested groups, `HandleTyped[Req, Res]`, `Chain`, `RequestID`, `slog` `Logger`, `Recover`, spec-safe `CORS`, buffered `JSON`, RFC 9457 Problem Details (`422` `FieldError`), and SSE streaming (`SSEWriter`, `StreamSSE`).
@@ -45,7 +45,7 @@ Velsu requires Go 1.26 or newer. Health probes, latency histograms, database poo
 
 ## Upcoming Phases (Pending Approval — One Phase at a Time)
 - [ ] **Phase C Extended Observability (`OBS-05`–`12`):** Log/trace redaction policy, bounded async hook queues, runtime metrics, and optional `integrations/observability-otel`.
-- [ ] **Unified Contract Engine, Binding & Full OpenAPI 3.1 (`pkg/contract`, `pkg/binding`):** Compile typed contracts once at registration to drive path/query/header/cookie/JSON/multipart binding, expanded validation (regex, UUID, IP, cross-field, conditional required), full OpenAPI 3.1 parity (security schemes, 400/413/422 auto-docs, nullable/required drift fixes), and additional fuzz tests.
+- [ ] **Unified Contract Engine, Binding & Full OpenAPI 3.1 (`pkg/contract`, `pkg/binding`):** Compile typed contracts once at registration to drive additional header, cookie and multipart binding, expanded validation (regex, UUID, IP, cross-field, conditional required), full OpenAPI 3.1 parity (security schemes, 400/413/422 auto-docs, nullable/required drift fixes), and additional fuzz tests.
 - [ ] **MCP Extensions & Zero-Dep AI SDK (`pkg/mcp`, `pkg/ai`, `pkg/aitest`):** Resources, URI templates, prompts, SSE progress notifications, pagination, stdio transport, provider-agnostic AI REST adapters, structured output, signed human-in-the-loop approvals, and fake test harnesses.
 - [ ] **Laravel-Class App Core (Zero-Dep Stdlib):** `pkg/config` (`.env` + strict validation), `pkg/tasks` (structured concurrency + post-response background work), `pkg/events`, `pkg/auth` (guards, RBAC policies/gates, rate limiter with IPv6 `/64` grouping, audit logs), `pkg/cache`, `pkg/storage`, `pkg/queue`, `pkg/workflow`, `pkg/schedule`, `pkg/notify`, `pkg/lang`.
 - [ ] **Official Heavy-App Integration Modules (`integrations/*/go.mod`):** `db` (Postgres/MySQL/SQLite/MongoDB), `valkey`, `storage-s3`, `auth-crypto` (Argon2/OAuth2/2FA/Passkeys), `realtime` (WebSockets), `notify-smtp`, `inertia`, `otel`.

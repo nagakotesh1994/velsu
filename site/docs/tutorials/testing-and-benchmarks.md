@@ -39,7 +39,7 @@ type ItemRes struct {
 
 func newTestApp() *velsu.App {
 	app := velsu.New()
-	velsu.Handle(app, "POST /items", func(ctx context.Context, req CreateReq) (ItemRes, error) {
+	velsu.Post(app, "/items", func(ctx context.Context, req CreateReq) (ItemRes, error) {
 		return ItemRes{ID: "1", Name: req.Name}, nil
 	}, velsu.WithStatus(http.StatusCreated))
 	return app

@@ -27,6 +27,25 @@ func TestNumericOneOf(t *testing.T) {
 	}
 }
 
+func TestCompiledPlans(t *testing.T) {
+	type node struct {
+		State string `json:"state" validate:"oneof=open closed"`
+		Child *node `json:"child"`
+	}
+	for range 8 {
+		t.Run("parallel", func(t *testing.T) {
+			t.Parallel()
+			if err := CompileType(reflect.TypeFor[node]()); err != nil {
+				t.Fatal(err)
+			}
+			errs := Struct(node{State: "open", Child: &node{State: "bad"}})
+			if len(errs) != 1 || errs[0].Field != "child.state" {
+				t.Fatalf("unexpected errors: %v", errs)
+			}
+		})
+	}
+}
+
 func TestValidateRules(t *testing.T) {
 	type sample struct {
 		Name     string   `json:"name" validate:"required,min=2,max=10"`

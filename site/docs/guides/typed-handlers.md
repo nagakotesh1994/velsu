@@ -3,14 +3,64 @@ id: typed-handlers
 title: Typed handlers
 ---
 
-`velsu.Handle[Req, Res]` registers a strongly typed JSON handler on either `*velsu.App` or any route group (`*router.Router`).
+Use `velsu.Get`, `velsu.Post`, `velsu.Put`, `velsu.Patch` or `velsu.Delete` to register a Go function on an app or a group. Pass only the path. Go infers the input and output types from the function.
+
+## Organize routes with a controller
+
+A controller is an ordinary Go struct. This one stores a greeting prefix and has two methods. The first takes no body. The second accepts a validated JSON object.
+
+```go title="main.go"
+package main
+
+import (
+    "context"
+    "log"
+
+    "github.com/nagakotesh1994/velsu"
+)
+
+type Greetings struct{ Prefix string }
+
+type Input struct {
+    Name string `json:"name" validate:"required,min=2"`
+}
+
+func (g Greetings) Index(ctx context.Context, _ velsu.Empty) (string, error) {
+    return g.Prefix, nil
+}
+
+func (g Greetings) Create(ctx context.Context, in Input) (string, error) {
+    return g.Prefix + ", " + in.Name + "!", nil
+}
+
+func main() {
+    app := velsu.New()
+    api := app.Group("/api")
+    greetings := Greetings{Prefix: "Hello"}
+
+    velsu.Get(api, "/greetings", greetings.Index)
+    velsu.Post(api, "/greetings", greetings.Create)
+
+    if err := app.Run(context.Background(), "127.0.0.1:8080"); err != nil {
+        log.Fatal(err)
+    }
+}
+```
+
+Run `go run .` in an [initialized project](/docs/getting-started/installation). Open [GET /api/greetings](http://127.0.0.1:8080/api/greetings) to see `"Hello"`. Send `{"name":"Mira"}` to the same URL with POST and you get `"Hello, Mira!"`. A one-character name returns HTTP 422.
+
+### Which helper should I use?
+
+- **Typed JSON** — `velsu.Post(api, "/greetings", greetings.Create)` checks the JSON before calling your method. Use `velsu.Empty` for any method with no request body.
+- **Path or query inputs** — use [typed parameters](/docs/guides/routing-and-groups#typed-path-and-query-inputs) with `velsu.WithParams()`, or use `api.Get` and `r.PathValue("id")` for direct HTTP access.
+- **Explicit method pattern** — `velsu.Handle(api, "POST /greetings", greetings.Create)` remains equivalent to the POST helper. Register each route once.
 
 ## Catch misspelled fields
 
 In the [quickstart](/docs/getting-started/quickstart), replace the existing registration with this one. Keep the same `greet` function.
 
 ```go title="main.go"
-velsu.Handle(app, "POST /greet", greet,
+velsu.Post(app, "/greet", greet,
     velsu.WithDisallowUnknownFields(),
     velsu.WithSummary("Greet a visitor"),
 )
@@ -29,7 +79,7 @@ By default Velsu ignores the extra key. With strict decoding, it triggers **400 
 Use the types and route group from the [items tutorial](/docs/tutorials/first-json-api). This simplified handler returns a fixed ID. The tutorial shows how to store the item.
 
 ```go
-velsu.Handle(api, "POST /items", func(ctx context.Context, req CreateItemRequest) (Item, error) {
+velsu.Post(api, "/items", func(ctx context.Context, req CreateItemRequest) (Item, error) {
 	return Item{ID: "1", Name: req.Name}, nil
 },
 	velsu.WithStatus(http.StatusCreated),
@@ -44,6 +94,7 @@ velsu.Handle(api, "POST /items", func(ctx context.Context, req CreateItemRequest
 
 | Option | Behavior |
 | --- | --- |
+| `WithParams()` | Reads explicitly tagged path, query and optional JSON body fields on HTTP routes |
 | `WithStatus(code)` | Overrides success status (default: `200 OK`, or `204 No Content` when `Res` is `velsu.Empty`) |
 | `WithDisallowUnknownFields()` | Rejects JSON payloads containing fields absent from `Req` (default is permissive) |
 | `WithSkipValidation()` | Disables registration-time `CompileType` check and runtime `validate.Validate` |

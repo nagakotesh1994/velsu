@@ -17,7 +17,7 @@ Run these commands in a terminal. If you followed [Installation](/docs/getting-s
 mkdir greetings
 cd greetings
 go mod init example.com/greetings
-go get github.com/nagakotesh1994/velsu
+go get github.com/nagakotesh1994/velsu@main
 ```
 
 ## 2. Add the handler
@@ -49,7 +49,7 @@ func greet(ctx context.Context, in Input) (Reply, error) {
 
 func main() {
     app := velsu.New()
-    velsu.Handle(app, "POST /greet", greet)
+    velsu.Post(app, "/greet", greet)
     openapi.Register(app, openapi.Config{
         Title: "Greetings API", Version: "1.0.0",
     })

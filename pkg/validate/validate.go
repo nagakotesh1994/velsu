@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/nagakotesh1994/velsu/pkg/response"
@@ -62,15 +63,14 @@ func compileTypeRecursive(t reflect.Type, path string, visited map[reflect.Type]
 		t = t.Elem()
 	}
 
+	if visited[t] {
+		return nil
+	}
+	visited[t] = true
 	switch t.Kind() {
 	case reflect.Slice, reflect.Array, reflect.Map:
 		return compileTypeRecursive(t.Elem(), path, visited)
 	case reflect.Struct:
-		if visited[t] {
-			return nil
-		}
-		visited[t] = true
-		defer delete(visited, t)
 
 		for i := 0; i < t.NumField(); i++ {
 			field := t.Field(i)
@@ -107,6 +107,7 @@ func compileTypeRecursive(t reflect.Type, path string, visited map[reflect.Type]
 				return err
 			}
 		}
+		fieldsFor(t)
 	}
 	return nil
 }
@@ -281,45 +282,19 @@ func validateValue(rv reflect.Value, prefix string, visited map[uintptr]bool, er
 		return
 	}
 
-	rt := rv.Type()
-	for i := 0; i < rt.NumField(); i++ {
-		field := rt.Field(i)
-		if !field.IsExported() {
-			continue
-		}
-
-		jsonName, hasJSONName, skip := parseJSONTag(field.Tag.Get("json"))
-		if skip {
-			continue
-		}
-
-		fv := rv.Field(i)
-		tag := field.Tag.Get("validate")
-
-		// Anonymous embedded struct fields flatten into the parent JSON object
-		// unless explicitly given a JSON field name.
-		if field.Anonymous && !hasJSONName {
-			if tag != "" {
-				applyTagRules(fv, field.Name, tag, errs)
-			}
+	for _, field := range fieldsFor(rv.Type()) {
+		fv := rv.Field(field.index)
+		if field.flatten {
+			applyTagRules(fv, field.name, field.rules, errs)
 			validateValue(fv, prefix, visited, errs)
 			continue
 		}
-
-		name := field.Name
-		if jsonName != "" {
-			name = jsonName
-		}
-		path := name
+		path := field.name
 		if prefix != "" {
-			path = prefix + "." + name
+			path = prefix + "." + path
 		}
-
-		if tag != "" {
-			skipNested := applyTagRules(fv, path, tag, errs)
-			if skipNested {
-				continue
-			}
+		if applyTagRules(fv, path, field.rules, errs) {
+			continue
 		}
 
 		// Recurse into nested structs, pointers, interfaces, slices, arrays, and maps.
@@ -334,17 +309,60 @@ func validateValue(rv reflect.Value, prefix string, visited map[uintptr]bool, er
 	}
 }
 
-// applyTagRules evaluates comma-separated validate rules on fv and returns true
-// if `omitempty` matched an empty value (so remaining rules and nesting are skipped).
-func applyTagRules(fv reflect.Value, path, tag string, errs *[]FieldError) bool {
-	rules := strings.Split(tag, ",")
-	for _, raw := range rules {
-		rule := strings.TrimSpace(raw)
-		if rule == "" {
+// Cache immutable field metadata by concrete Go type, never by request data.
+type fieldPlan struct {
+	index   int
+	name    string
+	flatten bool
+	rules   []tagRule
+}
+type tagRule struct {
+	name, param string
+	choices     []string
+}
+
+var plans sync.Map // reflect.Type -> []fieldPlan
+
+func fieldsFor(t reflect.Type) []fieldPlan {
+	if v, ok := plans.Load(t); ok {
+		return v.([]fieldPlan)
+	}
+	fields := make([]fieldPlan, 0, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.IsExported() {
 			continue
 		}
+		name, named, skip := parseJSONTag(f.Tag.Get("json"))
+		if skip {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		field := fieldPlan{index: i, name: name, flatten: f.Anonymous && !named}
+		for raw := range strings.SplitSeq(f.Tag.Get("validate"), ",") {
+			rule := strings.TrimSpace(raw)
+			if rule == "" {
+				continue
+			}
+			key, param, _ := strings.Cut(rule, "=")
+			r := tagRule{name: key, param: param}
+			if key == "oneof" {
+				r.choices = strings.Fields(param)
+			}
+			field.rules = append(field.rules, r)
+		}
+		fields = append(fields, field)
+	}
+	actual, _ := plans.LoadOrStore(t, fields)
+	return actual.([]fieldPlan)
+}
 
-		name, param, _ := strings.Cut(rule, "=")
+// applyTagRules returns true when subsequent rules and nested checks should stop.
+func applyTagRules(fv reflect.Value, path string, rules []tagRule, errs *[]FieldError) bool {
+	for _, rule := range rules {
+		name, param := rule.name, rule.param
 		switch name {
 		case "omitempty":
 			if isEmpty(fv) {
@@ -364,7 +382,7 @@ func applyTagRules(fv reflect.Value, path, tag string, errs *[]FieldError) bool 
 		case "max":
 			checkMinMax(fv, path, "max", param, errs)
 		case "oneof":
-			checkOneOf(fv, path, param, errs)
+			checkOneOf(fv, path, param, rule.choices, errs)
 		case "email":
 			checkEmail(fv, path, errs)
 		case "url":
@@ -472,13 +490,12 @@ func checkMinMax(fv reflect.Value, path, rule, param string, errs *[]FieldError)
 	}
 }
 
-func checkOneOf(fv reflect.Value, path, param string, errs *[]FieldError) {
+func checkOneOf(fv reflect.Value, path, param string, allowed []string, errs *[]FieldError) {
 	v, ok := deref(fv)
 	if !ok {
 		return
 	}
 
-	allowed := strings.Fields(param)
 	if len(allowed) == 0 {
 		*errs = append(*errs, FieldError{
 			Field:   path,

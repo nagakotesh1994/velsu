@@ -1,6 +1,8 @@
 # Velsu
 
-A lightweight, reusable, zero-dependency, AI-native Go API framework built directly on the standard `net/http` library.
+A developer-first Go framework for building APIs with less boilerplate. Velsu uses the standard `net/http` library with zero third-party dependencies in core. AI integrations are optional.
+
+[Design principles](docs/DESIGN_PRINCIPLES.md) ? [Quickstart](site/docs/getting-started/quickstart.md) ? [Routing](site/docs/guides/routing-and-groups.md)
 
 Named after Lord Kartikeya's *Shakti Vel* spear—focused, fast, and minimal.
 
@@ -9,6 +11,18 @@ Named after Lord Kartikeya's *Shakti Vel* spear—focused, fast, and minimal.
 **Use unique health check names.** Registering the same name twice in one registry now panics. Readiness also returns HTTP 503 if draining starts during a check.
 
 Numeric `oneof` rules now compare values. Refresh generated clients and cached MCP schemas to pick up corrected float bounds, unsigned enum values and map size limits. See the [upgrade notes](site/docs/upgrade-notes.md) and [changelog](CHANGELOG.md).
+
+## Typed routes
+
+Pass a function or a controller method directly. Go infers the request and response types.
+
+```go
+api := app.Group("/api/v1")
+velsu.Get(api, "/items", items.Index)
+velsu.Post(api, "/items", items.Store, velsu.WithStatus(http.StatusCreated))
+```
+
+Use `velsu.Empty` for a request without a body. Use `velsu.WithParams()` for [typed path and query fields](site/docs/guides/routing-and-groups.md), or `api.Get` for direct HTTP access. Existing `velsu.Handle` calls continue to work.
 
 ## Features
 
@@ -30,7 +44,7 @@ Numeric `oneof` rules now compare values. Refresh generated clients and cached M
 ## Install
 
 ```bash
-go get github.com/nagakotesh1994/velsu
+go get github.com/nagakotesh1994/velsu@main
 ```
 
 ## Quickstart
@@ -91,7 +105,7 @@ func main() {
 	app.Get("/metrics", metrics.MetricsHandler())
 
 	api := app.Group("/api/v1")
-	velsu.Handle(api, "POST /items", func(ctx context.Context, req CreateItemReq) (ItemRes, error) {
+	velsu.Post(api, "/items", func(ctx context.Context, req CreateItemReq) (ItemRes, error) {
 		return ItemRes{ID: "item-1", Name: req.Name}, nil
 	},
 		velsu.WithStatus(http.StatusCreated),

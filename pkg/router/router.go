@@ -30,16 +30,18 @@ type MCPInvoker func(ctx context.Context, args json.RawMessage) (any, error)
 
 // RouteInfo describes a registered route on the router.
 type RouteInfo struct {
-	Method             string
-	Path               string
-	Pattern            string
-	Summary            string
-	Description        string
-	Tags               []string
-	OperationID        string
-	SuccessStatus      int
-	RequestType        reflect.Type
-	ResponseType       reflect.Type
+	BodyType              reflect.Type // JSON body field for mixed URL and body requests
+	Parameters            []Parameter
+	Method                string
+	Path                  string
+	Pattern               string
+	Summary               string
+	Description           string
+	Tags                  []string
+	OperationID           string
+	SuccessStatus         int
+	RequestType           reflect.Type
+	ResponseType          reflect.Type
 	IsTyped               bool
 	DisallowUnknownFields bool
 	MCPTool               bool
@@ -297,12 +299,13 @@ func (r *Router) handleWithMeta(pattern string, h http.Handler, meta RouteInfo) 
 	}
 
 	wrapped := h
-	// Publish canonical route pattern into the shared request scope so outer
-	// telemetry/hooks observe the exact matched route even across r.WithContext clones.
-	canonicalPattern := fullPattern
+	// Publish canonical route path (method already stripped at registration)
+	// into the shared request scope so outer telemetry/hooks observe the exact
+	// matched route even across r.WithContext clones.
+	canonicalPath := path
 	patternPublisher := middleware.Middleware(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			middleware.SetRoutePattern(req.Context(), canonicalPattern)
+			middleware.SetRoutePattern(req.Context(), canonicalPath)
 			next.ServeHTTP(w, req)
 		})
 	})
@@ -385,6 +388,7 @@ func (r *Router) Routes() []RouteInfo {
 	defer r.mu.RUnlock()
 	copied := slices.Clone(*r.routes)
 	for i := range copied {
+		copied[i].Parameters = slices.Clone(copied[i].Parameters)
 		if len(copied[i].Tags) > 0 {
 			copied[i].Tags = slices.Clone(copied[i].Tags)
 		}

@@ -58,7 +58,7 @@ func main() {
 		return nil
 	})
 
-	velsu.Handle(api, "POST /items", func(ctx context.Context, req CreateItemReq) (ItemRes, error) {
+	velsu.Post(api, "/items", func(ctx context.Context, req CreateItemReq) (ItemRes, error) {
 		if req.Name == "forbidden" {
 			return ItemRes{}, response.NewProblemError(http.StatusForbidden, "FORBIDDEN", "reserved name")
 		}

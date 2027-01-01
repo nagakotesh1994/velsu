@@ -7,7 +7,7 @@ Velsu evolves strictly one verified phase at a time while preserving **0 externa
 
 ## Implemented Now
 
-Velsu requires Go 1.26 or newer. Health probes, latency histograms, database pool metrics and MCP input wrapping are available. See the [upgrade notes](upgrade-notes.md) for changes to readiness, validation and generated schemas.
+Velsu requires Go 1.26 or newer. Typed HTTP methods, controller resources, opt-in path and query binding, health probes, latency histograms, database pool metrics and MCP input wrapping are available. See the [upgrade notes](upgrade-notes.md) for changes to readiness, validation and generated schemas.
 
 ### Core & Hardening (Committed at `97234ac`, CI Green with `-race`)
 - **Core engine:** `velsu.New()`, `App` with timeouts & graceful shutdown, `pkg/router` (`ServeMux` wrapper, isolated nested groups, `HandleTyped[Req, Res]`, `defer` mutex unlock, `Freeze()` lifecycle).
@@ -33,7 +33,7 @@ The items below do **not** exist in the repository yet. Do not depend on them un
 :::
 
 1. **Extended Observability (`OBS-05`–`12`):** Log/trace redaction policy, bounded async hook queues, runtime metrics, and optional `integrations/observability-otel`.
-2. **Unified Contract Engine & Binding (`pkg/contract`, `pkg/binding`):** Compile contracts once at registration to remove hot-path reflection and support path/query/header/cookie/JSON/multipart binding, expanded validation (`uuid`, `ip`, regex `pattern`, conditional required, cross-field rules), full OpenAPI 3.1 parity (security schemes, auto 400/413/422 responses), and additional fuzz tests.
+2. **Unified Contract Engine & Binding (`pkg/contract`, `pkg/binding`):** Compile contracts once at registration to remove hot-path reflection and support additional header, cookie and multipart binding, expanded validation (`uuid`, `ip`, regex `pattern`, conditional required, cross-field rules), full OpenAPI 3.1 parity (security schemes, auto 400/413/422 responses), and additional fuzz tests.
 3. **MCP Extensions & Zero-Dep AI SDK (`pkg/mcp`, `pkg/ai`, `pkg/aitest`):** Resources, URI templates, prompts, SSE progress notifications, pagination, `stdio` transport, provider-agnostic AI REST adapters, structured output, signed human-in-the-loop approvals, and fake test harnesses.
 4. **App Core Subsystems (Zero-Dep Stdlib):** `pkg/config`, `pkg/tasks`, `pkg/events`, `pkg/auth` (RBAC policies/gates, rate limiter with IPv6 `/64` grouping, audit logging), `pkg/cache`, `pkg/storage`, `pkg/queue`, `pkg/workflow`, `pkg/schedule`, `pkg/notify`, `pkg/lang`.
 5. **External Integration Modules (`integrations/*/go.mod`):** `db` (Postgres/MySQL/SQLite/MongoDB), `valkey`, `storage-s3`, `auth-crypto`, `realtime`, `notify-smtp`, `inertia`, `otel`.

@@ -1,8 +1,12 @@
 # AGENT.md — Velsu Go Web Framework
 
-> **Project:** `Velsu` (`github.com/nagakotesh1994/velsu`) — a standalone, zero-dependency, AI-native, type-safe Go API framework built on the standard `net/http` library.
+> **Project:** `Velsu` (`github.com/nagakotesh1994/velsu`) — a standalone, zero-dependency, developer-first, type-safe Go API framework built on the standard `net/http` library.
 > **Origin:** Named after Lord Kartikeya's divine *Shakti Vel* spear—symbolizing focus, speed, and depth of knowledge.
 > **Status:** Core Phases 1–4, Security Hardening (`V-001`–`V-012`), Phase A P0 closure (`SEC-01`/`02`, `MIG-01`–`03`), Phase B core fixes (`SEC-03`–`06`, `MIG-04`, `MIG-05.01`/`02`/`07`), Phase C core telemetry fixes (`OBS-01`–`04`), dual-version MCP (`2025-03-26` + stateless `2026-07-28`), and `pkg/migrate` + `cmd/velsu` CLI are implemented. Core `go.mod` has **0 external dependencies**. CI runs Go `1.26` and `1.27` with `-race` across core and `integrations/*`.
+
+## Design direction
+
+Read [Velsu design principles](docs/DESIGN_PRINCIPLES.md) before proposing APIs. Optimize for people writing Go by hand. Keep AI and MCP optional, favor explicit typed functions and method values, and measure hot-path changes against existing behavior. Include working examples and failure-path tests.
 
 ## 1. Non-Negotiable Architecture Rules
 - **Zero-Dependency Core:** Root `go.mod` uses ONLY the Go standard library (`net/http`, `database/sql`, `io/fs`, `embed`, `encoding/json`, `log/slog`, `reflect`, `crypto/rand`, `crypto/sha256`, `flag`). Never add third-party packages to root `go.mod`.

@@ -14,7 +14,7 @@ Timestamped SQL migrations created with `cmd/velsu` and executed inside your com
 
 ```bash
 go mod init example.com/items
-go get github.com/nagakotesh1994/velsu
+go get github.com/nagakotesh1994/velsu@main
 go get modernc.org/sqlite@v1.64.0
 ```
 

@@ -67,7 +67,7 @@ func main() {
 		Version: "0.3.0",
 	})
 
-	velsu.Handle(app, "GET /healthz", func(ctx context.Context, _ velsu.Empty) (HealthResponse, error) {
+	velsu.Get(app, "/healthz", func(ctx context.Context, _ velsu.Empty) (HealthResponse, error) {
 		return HealthResponse{
 			Status:    "ok",
 			Framework: "velsu",
@@ -86,7 +86,7 @@ func main() {
 
 	api := app.Group("/api/v1")
 
-	velsu.Handle(api, "POST /items", func(ctx context.Context, req CreateItemRequest) (Item, error) {
+	velsu.Post(api, "/items", func(ctx context.Context, req CreateItemRequest) (Item, error) {
 		mu.Lock()
 		seq++
 		id := fmt.Sprintf("item-%d", seq)
